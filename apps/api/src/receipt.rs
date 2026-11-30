@@ -1051,13 +1051,19 @@ impl Db {
     }
 }
 
+const THUMB_MAX: usize = 8_000_000;
+const FULL_MAX: usize = 32 * 1024 * 1024;
+
+fn photo_id_ok(photo_id: &str) -> bool {
+    !photo_id.is_empty()
+        && !photo_id.contains('/')
+        && !photo_id.contains('\\')
+        && !photo_id.contains("..")
+}
+
 /// Thumbnail bytes for a receipt photo. Immich first, then the copy saved at intake.
 pub async fn receipt_thumbnail(photo_id: &str) -> Result<(Vec<u8>, String)> {
-    if photo_id.is_empty()
-        || photo_id.contains('/')
-        || photo_id.contains('\\')
-        || photo_id.contains("..")
-    {
+    if !photo_id_ok(photo_id) {
         anyhow::bail!("bad photo id");
     }
     if let Ok(cfg) = ImmichConfig::from_env() {
@@ -1066,45 +1072,96 @@ pub async fn receipt_thumbnail(photo_id: &str) -> Result<(Vec<u8>, String)> {
             Err(e) => tracing::warn!("immich thumbnail failed: {e:#}"),
         }
     }
-    if let Some(local) = read_local_receipt(photo_id) {
+    if let Some(local) = read_local_receipt(photo_id, THUMB_MAX) {
         return Ok(local);
     }
     anyhow::bail!("thumbnail unavailable")
 }
 
+/// Full receipt bytes for the viewer. Immich original, then Immich preview, then the local copy.
+/// The Immich key stays on this server. Callers return only image bytes and a content type.
+pub async fn receipt_full_image(photo_id: &str) -> Result<(Vec<u8>, String)> {
+    if !photo_id_ok(photo_id) {
+        anyhow::bail!("bad photo id");
+    }
+    if let Ok(cfg) = ImmichConfig::from_env() {
+        match fetch_immich_full(&cfg, photo_id).await {
+            Ok(found) => return Ok(found),
+            Err(e) => tracing::warn!("immich full image failed: {e:#}"),
+        }
+    }
+    if let Some(local) = read_local_receipt(photo_id, FULL_MAX) {
+        return Ok(local);
+    }
+    anyhow::bail!("full image unavailable")
+}
+
 async fn fetch_immich_thumbnail(cfg: &ImmichConfig, photo_id: &str) -> Result<(Vec<u8>, String)> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .context("immich http client")?;
+    let client = immich_client(20)?;
     let mut last_err = None;
     for size in ["thumbnail", "preview"] {
         let path = format!("/api/assets/{photo_id}/thumbnail?size={size}");
-        match immich_send(&client, cfg, reqwest::Method::GET, &path, None).await {
-            Ok(resp) => {
-                let content_type = resp
-                    .headers()
-                    .get(reqwest::header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("image/jpeg")
-                    .to_string();
-                let bytes = resp
-                    .bytes()
-                    .await
-                    .context("immich thumbnail body")?
-                    .to_vec();
-                if bytes.is_empty() || bytes.len() > 8_000_000 {
-                    anyhow::bail!("thumbnail size");
-                }
-                return Ok((bytes, normalize_image_type(&content_type)));
-            }
+        match immich_get_image(&client, cfg, &path, THUMB_MAX).await {
+            Ok(found) => return Ok(found),
             Err(e) => last_err = Some(e),
         }
     }
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("thumbnail unavailable")))
 }
 
-fn read_local_receipt(photo_id: &str) -> Option<(Vec<u8>, String)> {
+pub(crate) async fn fetch_immich_full(
+    cfg: &ImmichConfig,
+    photo_id: &str,
+) -> Result<(Vec<u8>, String)> {
+    fetch_immich_full_limited(cfg, photo_id, FULL_MAX).await
+}
+
+async fn fetch_immich_full_limited(
+    cfg: &ImmichConfig,
+    photo_id: &str,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, String)> {
+    let client = immich_client(30)?;
+    let original = format!("/api/assets/{photo_id}/original");
+    match immich_get_image(&client, cfg, &original, max_bytes).await {
+        Ok(found) => return Ok(found),
+        Err(e) => tracing::warn!("immich original unavailable, trying preview: {e:#}"),
+    }
+    let preview = format!("/api/assets/{photo_id}/thumbnail?size=preview");
+    immich_get_image(&client, cfg, &preview, max_bytes).await
+}
+
+fn immich_client(timeout_secs: u64) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .build()
+        .context("immich http client")
+}
+
+async fn immich_get_image(
+    client: &reqwest::Client,
+    cfg: &ImmichConfig,
+    path: &str,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, String)> {
+    let resp = immich_send(client, cfg, reqwest::Method::GET, path, None).await?;
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("image/jpeg")
+        .to_string();
+    if !displayable_image_type(&content_type) {
+        anyhow::bail!("unsupported image type");
+    }
+    let bytes = resp.bytes().await.context("immich image body")?.to_vec();
+    if bytes.is_empty() || bytes.len() > max_bytes {
+        anyhow::bail!("image size");
+    }
+    Ok((bytes, normalize_image_type(&content_type)))
+}
+
+fn read_local_receipt(photo_id: &str, max_bytes: usize) -> Option<(Vec<u8>, String)> {
     let dir =
         std::env::var("TALLY_RECEIPT_DIR").unwrap_or_else(|_| "/app/data/receipts".to_string());
     for (ext, content_type) in [
@@ -1114,12 +1171,31 @@ fn read_local_receipt(photo_id: &str) -> Option<(Vec<u8>, String)> {
     ] {
         let path = Path::new(&dir).join(format!("{photo_id}.{ext}"));
         if let Ok(bytes) = std::fs::read(&path) {
-            if !bytes.is_empty() && bytes.len() <= 8_000_000 {
+            if !bytes.is_empty() && bytes.len() <= max_bytes {
                 return Some((bytes, content_type.to_string()));
             }
         }
     }
     None
+}
+
+fn displayable_image_type(content_type: &str) -> bool {
+    let base = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    base.is_empty()
+        || matches!(
+            base.as_str(),
+            "image/jpeg"
+                | "image/jpg"
+                | "image/png"
+                | "image/webp"
+                | "image/gif"
+                | "application/octet-stream"
+        )
 }
 
 fn normalize_image_type(content_type: &str) -> String {
@@ -1143,8 +1219,9 @@ fn normalize_image_type(content_type: &str) -> String {
 mod tests {
     use super::*;
     use crate::crypto::Crypto;
-    use axum::extract::{Path, State};
+    use axum::extract::{Path, Query, State};
     use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
     use axum::routing::{get, post};
     use axum::{Json, Router};
     use base64::engine::general_purpose::STANDARD as B64;
@@ -2188,5 +2265,247 @@ mod tests {
         )
         .await;
         assert_eq!(photo, "photo-relink");
+    }
+
+    #[derive(Clone)]
+    struct ImageMock {
+        hits: Arc<Mutex<Vec<String>>>,
+        original: Option<Vec<u8>>,
+        preview: Option<Vec<u8>>,
+    }
+
+    fn note_key(headers: &HeaderMap, hits: &Mutex<Vec<String>>, what: &str) -> bool {
+        let present = headers.get("x-api-key").and_then(|v| v.to_str().ok()) == Some("test-key");
+        hits.lock()
+            .unwrap()
+            .push(format!("{what} {}", if present { "key-sent" } else { "key-missing" }));
+        present
+    }
+
+    async fn spawn_image_mock(
+        original: Option<Vec<u8>>,
+        preview: Option<Vec<u8>>,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let state = ImageMock {
+            hits: hits.clone(),
+            original,
+            preview,
+        };
+        let app = Router::new()
+            .route("/api/assets/{id}/original", get(mock_full_original))
+            .route("/api/assets/{id}/thumbnail", get(mock_full_preview))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    async fn mock_full_original(
+        State(state): State<ImageMock>,
+        headers: HeaderMap,
+        Path(id): Path<String>,
+    ) -> Result<axum::response::Response, StatusCode> {
+        if !note_key(&headers, &state.hits, &format!("original {id}")) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        let Some(bytes) = state.original.clone() else {
+            return Err(StatusCode::NOT_FOUND);
+        };
+        Ok((
+            [(axum::http::header::CONTENT_TYPE, "image/jpeg")],
+            bytes,
+        )
+            .into_response())
+    }
+
+    async fn mock_full_preview(
+        State(state): State<ImageMock>,
+        headers: HeaderMap,
+        Query(query): Query<std::collections::HashMap<String, String>>,
+        Path(id): Path<String>,
+    ) -> Result<axum::response::Response, StatusCode> {
+        let size = query.get("size").map(String::as_str).unwrap_or("");
+        if !note_key(&headers, &state.hits, &format!("preview {id} {size}")) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        if size != "preview" {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        let Some(bytes) = state.preview.clone() else {
+            return Err(StatusCode::NOT_FOUND);
+        };
+        Ok((
+            [(axum::http::header::CONTENT_TYPE, "image/jpeg")],
+            bytes,
+        )
+            .into_response())
+    }
+
+    fn image_cfg(base: String) -> ImmichConfig {
+        ImmichConfig {
+            base_url: base,
+            api_key: "test-key".into(),
+            receipt_dir: std::env::temp_dir(),
+        }
+    }
+
+    #[tokio::test]
+    async fn full_image_rejects_a_path_photo_id() {
+        let err = receipt_full_image("../not-a-photo").await.unwrap_err();
+        assert!(format!("{err:#}").contains("bad photo id"));
+    }
+
+    #[tokio::test]
+    async fn full_image_uses_original_and_keeps_the_key_off_the_bytes() {
+        let photo = "f4e8c1a0-6b2d-4e3a-9c71-2a0b5d7e9f11";
+        let original = b"ORIGINAL-JPEG".to_vec();
+        let (base, hits) = spawn_image_mock(Some(original.clone()), Some(b"PREVIEW".to_vec())).await;
+        let (bytes, content_type) = fetch_immich_full_limited(&image_cfg(base), photo, 1_000_000)
+            .await
+            .unwrap();
+        assert_eq!(bytes, original);
+        assert_eq!(content_type, "image/jpeg");
+        assert!(!String::from_utf8_lossy(&bytes).contains("test-key"));
+        let seen = hits.lock().unwrap().clone();
+        assert_eq!(seen, vec![format!("original {photo} key-sent")]);
+    }
+
+    #[tokio::test]
+    async fn full_image_falls_back_to_preview_when_original_is_missing_or_too_big() {
+        let photo = "a4e8c1a0-6b2d-4e3a-9c71-2a0b5d7e9f22";
+        let preview = b"PREVIEW-JPEG".to_vec();
+        let (base, hits) = spawn_image_mock(None, Some(preview.clone())).await;
+        let (bytes, _) = fetch_immich_full_limited(&image_cfg(base), photo, 1_000_000)
+            .await
+            .unwrap();
+        assert_eq!(bytes, preview);
+        let seen = hits.lock().unwrap().clone();
+        assert!(seen.iter().any(|hit| hit.starts_with("original ") && hit.ends_with("key-sent")));
+        assert!(seen.iter().any(|hit| hit.contains("preview ") && hit.ends_with("key-sent")));
+        assert!(seen.iter().all(|hit| hit.ends_with("key-sent")));
+
+        let small = b"PREV".to_vec();
+        let (base, _) = spawn_image_mock(Some(vec![9; 20]), Some(small.clone())).await;
+        let (bytes, _) = fetch_immich_full_limited(&image_cfg(base), photo, 8)
+            .await
+            .unwrap();
+        assert_eq!(bytes, small);
+        assert!(!bytes.windows(8).any(|window| window == b"test-key"));
+    }
+
+    #[tokio::test]
+    async fn signed_in_session_fetches_full_image_and_missing_session_is_401() {
+        let db = test_db().await;
+        let photo = "b4e8c1a0-6b2d-4e3a-9c71-2a0b5d7e9f33";
+        ingest_parsed(&db, photo, AccountScope::Personal, &blank(), "immich", "")
+            .await
+            .unwrap();
+        let id = receipt_id(&db, photo).await;
+        let dir = std::env::temp_dir().join(format!(
+            "tally-full-image-{}-{}",
+            std::process::id(),
+            id
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bytes = b"\xff\xd8\xff\xd9tally-full-image".to_vec();
+        std::fs::write(dir.join(format!("{photo}.jpg")), &bytes).unwrap();
+        let previous = std::env::var("TALLY_RECEIPT_DIR").ok();
+        std::env::set_var("TALLY_RECEIPT_DIR", &dir);
+        struct Restore(Option<String>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(value) => std::env::set_var("TALLY_RECEIPT_DIR", value),
+                    None => std::env::remove_var("TALLY_RECEIPT_DIR"),
+                }
+            }
+        }
+        let _restore = Restore(previous);
+
+        let state = std::sync::Arc::new(crate::AppState {
+            db: db.clone(),
+            tl: crate::clients::truelayer::TrueLayerClient::new(
+                "test".into(),
+                "test".into(),
+                "http://127.0.0.1".into(),
+            )
+            .unwrap(),
+            notifier: crate::notifier::Notifier::from_env(),
+            ai: crate::ai::AiClient::new(db.clone()),
+            oidc: None,
+        });
+        let session_store = crate::session_store::LibsqlSessionStore::new(db.conn.clone());
+        session_store.migrate().await.unwrap();
+        let session_layer = tower_sessions::SessionManagerLayer::new(session_store)
+            .with_secure(false)
+            .with_same_site(tower_sessions::cookie::SameSite::Lax);
+        let auth_layer = axum_login::AuthManagerLayerBuilder::new(
+            crate::auth_backend::Backend::new(db.clone()),
+            session_layer,
+        )
+        .build();
+        let app = crate::routes::router(state).layer(auth_layer);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/api/pending-receipts/{id}/full");
+        assert!(url.contains("/api/pending-receipts/"));
+        assert!(!url.contains("immich"));
+
+        let anonymous = client.get(&url).send().await.unwrap();
+        assert_eq!(anonymous.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let anonymous_body = anonymous.text().await.unwrap();
+        assert!(anonymous_body.contains("not authenticated"));
+        assert!(!anonymous_body.contains("test-key"));
+
+        let setup = client
+            .post(format!("http://{addr}/auth/setup"))
+            .json(&serde_json::json!({
+                "username": "viewer",
+                "password": "correct-horse"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(setup.status(), reqwest::StatusCode::OK);
+        let cookie = setup
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .map(|value| value.split(';').next().unwrap_or("").trim().to_string())
+            .filter(|value| !value.is_empty())
+            .collect::<Vec<_>>()
+            .join("; ");
+        assert!(!cookie.is_empty());
+        assert!(!cookie.to_ascii_lowercase().contains("api-key"));
+
+        let authed = client.get(&url).header(reqwest::header::COOKIE, &cookie).send().await.unwrap();
+        assert_eq!(authed.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            authed
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("image/jpeg")
+        );
+        assert!(authed.headers().get("x-api-key").is_none());
+        for (name, value) in authed.headers() {
+            let name = name.as_str().to_ascii_lowercase();
+            let text = value.to_str().unwrap_or("");
+            assert!(!name.contains("api-key"), "{name}");
+            assert!(!text.to_ascii_lowercase().contains("immich"), "{name}");
+            assert!(!text.contains("test-key"), "{name}");
+        }
+        let body = authed.bytes().await.unwrap();
+        assert_eq!(body.as_ref(), bytes.as_slice());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

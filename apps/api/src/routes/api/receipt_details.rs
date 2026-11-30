@@ -3,6 +3,7 @@
 //! PUT  /api/pending-receipts/{id}/details
 //! POST /api/pending-receipts/{id}/unlink
 //! GET  /api/pending-receipts/{id}/image
+//! GET  /api/pending-receipts/{id}/full
 
 use super::claims::receipt_json;
 use crate::receipt::{self, ManualDetails};
@@ -83,14 +84,46 @@ pub async fn image(
         .map_err(internal)?
         .ok_or((StatusCode::NOT_FOUND, "pending receipt not found".into()))?;
     match receipt::receipt_thumbnail(&row.photo_id).await {
-        Ok((bytes, content_type)) => {
-            Ok(([(header::CONTENT_TYPE, content_type)], bytes).into_response())
-        }
+        Ok((bytes, content_type)) => Ok(image_response(content_type, bytes)),
         Err(e) => {
             tracing::warn!(receipt_id = id, "receipt thumbnail unavailable: {e:#}");
             Err((StatusCode::NOT_FOUND, "thumbnail unavailable".into()))
         }
     }
+}
+
+/// Full-resolution receipt. Same session gate as the thumbnail. The body is image bytes
+/// from the server-side Immich proxy or the local copy. No Immich address or key is added.
+pub async fn full(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> Result<axum::response::Response, (StatusCode, String)> {
+    let row = state
+        .db
+        .get_pending_receipt(id)
+        .await
+        .map_err(internal)?
+        .ok_or((StatusCode::NOT_FOUND, "pending receipt not found".into()))?;
+    match receipt::receipt_full_image(&row.photo_id).await {
+        Ok((bytes, content_type)) => Ok(image_response(content_type, bytes)),
+        Err(e) => {
+            tracing::warn!(receipt_id = id, "receipt full image unavailable: {e:#}");
+            Err((StatusCode::NOT_FOUND, "full image unavailable".into()))
+        }
+    }
+}
+
+fn image_response(content_type: String, bytes: Vec<u8>) -> axum::response::Response {
+    (
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "private, no-store".into()),
+            (header::CONTENT_DISPOSITION, "inline".into()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
+        ],
+        bytes,
+    )
+        .into_response()
 }
 
 fn bad(message: String) -> (StatusCode, String) {

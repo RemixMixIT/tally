@@ -1,8 +1,14 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Receipt } from "lucide-react";
 import { api } from "@/lib/api";
+import {
+  nextRotation,
+  nextScale,
+  receiptImagePaths,
+  scaleFromPinch,
+} from "@/lib/receiptImage";
 
 export const Route = createFileRoute("/receipts")({
   component: ReceiptsPage,
@@ -24,6 +30,7 @@ interface PendingReceipt {
   detail_source: string | null;
   ocr_text: string | null;
   needs_details: boolean;
+  updated_at: number;
 }
 
 interface SaveResult {
@@ -92,9 +99,10 @@ function ReceiptsPage() {
         <h1 className="text-2xl font-extrabold tracking-tight">Receipt details</h1>
         <p className="text-sm text-mid mt-2 max-w-xl">
           Fill any amount, date, merchant, cash or card, and business or personal
-          that the scan missed. Save stores your values, keeps the original OCR
-          text, and matches a card payment straight away: exact amount, within 3
-          days. Claim flags stay on{" "}
+          that the scan missed. Click a thumbnail to open the full receipt beside
+          the fields, then zoom, pan, or rotate it while you type. Save stores your
+          values, keeps the original OCR text, and matches a card payment straight
+          away: exact amount, within 3 days. Claim flags stay on{" "}
           <Link to="/claims" className="underline">
             Claims
           </Link>
@@ -161,6 +169,147 @@ function FilterButton({
   );
 }
 
+function ReceiptViewer({ src, onClose }: { src: string; onClose: () => void }) {
+  const stageRef = useRef<HTMLDivElement>(null);
+  const [scale, setScale] = useState(1);
+  const [rotation, setRotation] = useState(0);
+  const [origin, setOrigin] = useState({ x: 0, y: 0 });
+  const pointers = useRef(new Map<number, { x: number; y: number }>());
+  const drag = useRef<{ x: number; y: number; ox: number; oy: number } | null>(null);
+  const pinch = useRef<{ distance: number; scale: number } | null>(null);
+  const live = useRef({ scale: 1, x: 0, y: 0 });
+  live.current = { scale, x: origin.x, y: origin.y };
+
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      const factor = event.deltaY < 0 ? 1.12 : 1 / 1.12;
+      setScale((current) => nextScale(current, factor));
+    };
+    stage.addEventListener("wheel", onWheel, { passive: false });
+    return () => stage.removeEventListener("wheel", onWheel);
+  }, []);
+
+  function pointerDistance(): number {
+    const points = [...pointers.current.values()];
+    if (points.length < 2) return 0;
+    return Math.hypot(points[0].x - points[1].x, points[0].y - points[1].y);
+  }
+
+  function onPointerDown(event: React.PointerEvent<HTMLDivElement>) {
+    event.currentTarget.setPointerCapture(event.pointerId);
+    pointers.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (pointers.current.size >= 2) {
+      pinch.current = { distance: pointerDistance(), scale: live.current.scale };
+      drag.current = null;
+      return;
+    }
+    drag.current = {
+      x: event.clientX,
+      y: event.clientY,
+      ox: live.current.x,
+      oy: live.current.y,
+    };
+  }
+
+  function onPointerMove(event: React.PointerEvent<HTMLDivElement>) {
+    if (!pointers.current.has(event.pointerId)) return;
+    pointers.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (pointers.current.size >= 2 && pinch.current) {
+      setScale(
+        scaleFromPinch(pinch.current.scale, pinch.current.distance, pointerDistance()),
+      );
+      return;
+    }
+    if (!drag.current) return;
+    setOrigin({
+      x: drag.current.ox + (event.clientX - drag.current.x),
+      y: drag.current.oy + (event.clientY - drag.current.y),
+    });
+  }
+
+  function onPointerUp(event: React.PointerEvent<HTMLDivElement>) {
+    pointers.current.delete(event.pointerId);
+    if (pointers.current.size < 2) pinch.current = null;
+    if (pointers.current.size === 0) drag.current = null;
+  }
+
+  function reset() {
+    setScale(1);
+    setRotation(0);
+    setOrigin({ x: 0, y: 0 });
+  }
+
+  return (
+    <div className="rounded border border-thin bg-soft">
+      <div className="flex flex-wrap items-center gap-1 p-1">
+        <button
+          type="button"
+          className="btn-ghost px-2 py-1 text-xs"
+          aria-label="Zoom out"
+          onClick={() => setScale((current) => nextScale(current, 1 / 1.25))}
+        >
+          −
+        </button>
+        <span className="w-10 text-center text-[10px] text-mid">{Math.round(scale * 100)}%</span>
+        <button
+          type="button"
+          className="btn-ghost px-2 py-1 text-xs"
+          aria-label="Zoom in"
+          onClick={() => setScale((current) => nextScale(current, 1.25))}
+        >
+          +
+        </button>
+        <button
+          type="button"
+          className="btn-ghost px-2 py-1 text-xs"
+          aria-label="Rotate 90 degrees"
+          onClick={() => setRotation((current) => nextRotation(current))}
+        >
+          Rotate
+        </button>
+        <button type="button" className="btn-ghost px-2 py-1 text-xs" onClick={reset}>
+          Reset
+        </button>
+        <a
+          className="btn-ghost px-2 py-1 text-xs"
+          href={src}
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          Open full image
+        </a>
+        <button type="button" className="btn-ghost ml-auto px-2 py-1 text-xs" onClick={onClose}>
+          Close
+        </button>
+      </div>
+      <div
+        ref={stageRef}
+        className="relative h-[46vh] min-h-56 overflow-hidden touch-none select-none md:h-[32rem]"
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={onPointerUp}
+        onPointerCancel={onPointerUp}
+      >
+        <img
+          src={src}
+          alt="Full receipt"
+          draggable={false}
+          className="pointer-events-none absolute left-1/2 top-1/2 max-h-full max-w-full"
+          style={{
+            transform: `translate(-50%, -50%) translate(${origin.x}px, ${origin.y}px) rotate(${rotation}deg) scale(${scale})`,
+          }}
+        />
+      </div>
+      <p className="px-2 py-1 text-[10px] text-mid">
+        Drag to pan. Scroll or pinch to zoom.
+      </p>
+    </div>
+  );
+}
+
 function ReceiptCard({ row }: { row: PendingReceipt }) {
   const qc = useQueryClient();
   const [amount, setAmount] = useState(pounds(row.extracted_amount));
@@ -170,6 +319,8 @@ function ReceiptCard({ row }: { row: PendingReceipt }) {
   const [scope, setScope] = useState(row.account_scope ?? "");
   const [note, setNote] = useState("");
   const [imageFailed, setImageFailed] = useState(false);
+  const [viewerOpen, setViewerOpen] = useState(false);
+  const images = receiptImagePaths(row.id);
 
   const save = useMutation({
     mutationFn: () =>
@@ -201,20 +352,37 @@ function ReceiptCard({ row }: { row: PendingReceipt }) {
   return (
     <li className="card p-4">
       <div className="flex flex-col md:flex-row gap-4">
-        <div className="w-full md:w-44 shrink-0">
+        <div
+          className={
+            viewerOpen
+              ? "sticky top-0 z-10 w-full shrink-0 bg-card md:static md:w-80"
+              : "w-full md:w-44 shrink-0"
+          }
+        >
           {imageFailed ? (
             <div className="w-full h-44 grid place-items-center rounded bg-soft text-xs text-mid">
               No thumbnail
             </div>
+          ) : viewerOpen ? (
+            <ReceiptViewer src={images.full} onClose={() => setViewerOpen(false)} />
           ) : (
-            <img
-              src={`/api/pending-receipts/${row.id}/image`}
-              alt="Receipt"
-              className="w-full h-44 object-contain rounded bg-soft"
-              onError={() => setImageFailed(true)}
-            />
+            <button
+              type="button"
+              className="w-full text-left"
+              onClick={() => setViewerOpen(true)}
+              aria-label={`Open full receipt ${row.id}`}
+            >
+              <img
+                src={images.thumbnail}
+                alt="Receipt"
+                className="w-full h-44 object-contain rounded bg-soft"
+                onError={() => setImageFailed(true)}
+              />
+            </button>
           )}
-          <p className="text-[10px] text-mid mt-1">Thumbnail via Immich</p>
+          {!viewerOpen && (
+            <p className="text-[10px] text-mid mt-1">Click to open the full receipt</p>
+          )}
         </div>
         <form
           className="flex-1 grid gap-3 sm:grid-cols-2"

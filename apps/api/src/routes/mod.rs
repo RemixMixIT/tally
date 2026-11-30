@@ -218,6 +218,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(api::receipt_details::image),
         )
         .route(
+            "/pending-receipts/{id}/full",
+            get(api::receipt_details::full),
+        )
+        .route(
             "/claim-packs",
             get(api::claims::list_packs).post(api::claims::generate),
         )
