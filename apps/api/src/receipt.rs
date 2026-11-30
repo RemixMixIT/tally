@@ -34,7 +34,7 @@ pub enum AccountScope {
 }
 
 impl AccountScope {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             AccountScope::Business => "business",
             AccountScope::Personal => "personal",
@@ -50,7 +50,7 @@ pub enum PaymentKind {
 }
 
 impl PaymentKind {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             PaymentKind::Cash => "cash",
             PaymentKind::Account => "account",
@@ -333,6 +333,107 @@ fn parse_supplier(text: &str) -> Option<String> {
     None
 }
 
+/// A receipt still needs a person to fill it in when amount, date, merchant,
+/// payment kind, or account scope is missing.
+pub fn needs_details(
+    amount: Option<i64>,
+    date: Option<i64>,
+    supplier: Option<&str>,
+    payment: Option<&str>,
+    scope: Option<&str>,
+) -> bool {
+    if amount.is_none() || date.is_none() {
+        return true;
+    }
+    if supplier.map(str::trim).filter(|s| !s.is_empty()).is_none() {
+        return true;
+    }
+    match payment {
+        Some("cash") | Some("account") => {}
+        _ => return true,
+    }
+    !matches!(scope, Some("business") | Some("personal"))
+}
+
+/// Pounds, optional £, optional comma decimal. Empty is "not entered".
+pub fn parse_manual_amount(raw: &str) -> Result<Option<i64>, String> {
+    let t = raw.trim().trim_start_matches(['£', ' ']).trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    if t.starts_with('-') {
+        return Err("amount cannot be negative".into());
+    }
+    let t = t.replace(',', ".");
+    let (pounds_str, pence_str) = if let Some((pounds, pence)) = t.split_once('.') {
+        if pence.is_empty() || pence.len() > 2 || !pence.chars().all(|c| c.is_ascii_digit()) {
+            return Err("amount needs pounds and up to two pence digits".into());
+        }
+        let padded = if pence.len() == 1 {
+            format!("{pence}0")
+        } else {
+            pence.to_string()
+        };
+        (pounds, padded)
+    } else {
+        (t.as_str(), "00".to_string())
+    };
+    if pounds_str.is_empty()
+        || pounds_str.len() > 7
+        || !pounds_str.chars().all(|c| c.is_ascii_digit())
+    {
+        return Err("amount is not a number of pounds".into());
+    }
+    let pounds: i64 = pounds_str
+        .parse()
+        .map_err(|_| "amount is not a number of pounds".to_string())?;
+    let pence: i64 = pence_str
+        .parse()
+        .map_err(|_| "amount is not a number of pounds".to_string())?;
+    Ok(Some(pounds * 100 + pence))
+}
+
+/// `YYYY-MM-DD`, midnight UTC. Empty is "not entered".
+pub fn parse_manual_date(raw: &str) -> Result<Option<i64>, String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    let parts: Vec<&str> = t.split('-').collect();
+    if parts.len() != 3 || parts[0].len() != 4 {
+        return Err("date must be YYYY-MM-DD".into());
+    }
+    let year: i32 = parts[0]
+        .parse()
+        .map_err(|_| "date must be YYYY-MM-DD".to_string())?;
+    let month: u32 = parts[1]
+        .parse()
+        .map_err(|_| "date must be YYYY-MM-DD".to_string())?;
+    let day: u32 = parts[2]
+        .parse()
+        .map_err(|_| "date must be YYYY-MM-DD".to_string())?;
+    ymd_midnight(year, month, day)
+        .map(Some)
+        .ok_or_else(|| "date is not a real day".into())
+}
+
+pub fn parse_payment_kind(raw: &str) -> Result<PaymentKind, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "cash" => Ok(PaymentKind::Cash),
+        "account" | "card" => Ok(PaymentKind::Account),
+        "unknown" | "" => Ok(PaymentKind::Unknown),
+        _ => Err("payment kind must be cash, account, or unknown".into()),
+    }
+}
+
+pub fn parse_account_scope(raw: &str) -> Result<AccountScope, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "business" => Ok(AccountScope::Business),
+        "personal" => Ok(AccountScope::Personal),
+        _ => Err("account scope must be business or personal".into()),
+    }
+}
+
 /// Body for `POST /api/search/metadata`. Tag ids only; no `updatedAfter`.
 pub fn search_body(tag_id: &str, page: u32, cursor: Option<&str>) -> serde_json::Value {
     let mut body = serde_json::json!({
@@ -440,7 +541,7 @@ async fn poll_with(db: &Db, cfg: &ImmichConfig) -> Result<PollReport> {
                 }
             };
             let parsed = parse_receipt(&ocr_text);
-            ingest_parsed(db, &meta, spec.scope, &parsed, "immich").await?;
+            ingest_parsed(db, &meta, spec.scope, &parsed, "immich", &ocr_text).await?;
             db.mark_receipt_asset_seen(&meta, &tag_id).await?;
             report.ingested += 1;
         }
@@ -666,6 +767,7 @@ async fn ingest_parsed(
     scope: AccountScope,
     parsed: &ParsedReceipt,
     source: &str,
+    ocr_text: &str,
 ) -> Result<()> {
     let candidates = match parsed.amount_cents {
         Some(amount) => db.list_open_debit_candidates(amount).await?,
@@ -695,8 +797,18 @@ async fn ingest_parsed(
         scope,
         payment: parsed.payment,
         source,
+        ocr_text,
     })
     .await
+}
+
+/// Values John typed on a pending receipt. Saving these re-runs the matcher.
+pub struct ManualDetails {
+    pub amount_cents: Option<i64>,
+    pub date_utc: Option<i64>,
+    pub supplier: Option<String>,
+    pub payment: PaymentKind,
+    pub scope: AccountScope,
 }
 
 struct ReceiptIntake<'a> {
@@ -710,6 +822,7 @@ struct ReceiptIntake<'a> {
     scope: AccountScope,
     payment: PaymentKind,
     source: &'a str,
+    ocr_text: &'a str,
 }
 
 impl Db {
@@ -788,8 +901,8 @@ impl Db {
                 "INSERT INTO pending_receipt (
                     photo_id, extracted_amount, extracted_date, status, linked_transaction_id,
                     created_at, updated_at, extracted_supplier, flagged_for_review, account_scope,
-                    payment_kind, source
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    payment_kind, source, ocr_text, detail_source
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'ocr')",
                 libsql::params![
                     row.photo_id,
                     row.amount_cents,
@@ -803,10 +916,226 @@ impl Db {
                     row.scope.as_str(),
                     row.payment.as_str(),
                     row.source,
+                    row.ocr_text,
                 ],
             )
             .await?;
         Ok(())
+    }
+
+    async fn detach_receipt_photo(&self, transaction_id: i64, photo_id: &str) -> Result<()> {
+        self.conn
+            .execute(
+                "UPDATE transactions
+                 SET receipt_photo_id = NULL, updated_at = ?1
+                 WHERE id = ?2 AND receipt_photo_id = ?3",
+                libsql::params![chrono::Utc::now().timestamp(), transaction_id, photo_id],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Store a hand edit, keep the original OCR text, and match again immediately.
+    /// Cash with an amount and a date is recorded as cash and is not flagged.
+    /// A card with no single exact hit stays pending and flagged.
+    pub async fn apply_manual_details(
+        &self,
+        id: i64,
+        details: ManualDetails,
+    ) -> Result<Option<crate::models::PendingReceipt>> {
+        let Some(existing) = self.get_pending_receipt(id).await? else {
+            return Ok(None);
+        };
+        if let Some(linked) = existing.linked_transaction_id {
+            self.detach_receipt_photo(linked, &existing.photo_id)
+                .await?;
+        }
+        let supplier = details
+            .supplier
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(200).collect::<String>());
+        let parsed = ParsedReceipt {
+            amount_cents: details.amount_cents,
+            date_utc: details.date_utc,
+            supplier: supplier.clone(),
+            payment: details.payment,
+        };
+        let decision = if parsed.payment == PaymentKind::Unknown {
+            MatchDecision::Pending {
+                status: "unmatched",
+            }
+        } else {
+            let candidates = match parsed.amount_cents {
+                Some(amount) if parsed.payment != PaymentKind::Cash => {
+                    self.list_open_debit_candidates(amount).await?
+                }
+                _ => Vec::new(),
+            };
+            decide(&parsed, details.scope, &candidates)
+        };
+        let (status, linked) = match decision {
+            MatchDecision::Matched { transaction_id } => {
+                let attached = self
+                    .attach_receipt_photo(transaction_id, &existing.photo_id)
+                    .await?;
+                if attached {
+                    ("matched", Some(transaction_id))
+                } else {
+                    ("unmatched", None)
+                }
+            }
+            MatchDecision::Pending { status } => (status, None),
+        };
+        let flagged = match (status, parsed.amount_cents, parsed.date_utc) {
+            ("matched", _, _) => false,
+            ("cash", Some(_), Some(_)) => false,
+            _ => true,
+        };
+        let now = chrono::Utc::now().timestamp();
+        self.conn
+            .execute(
+                "UPDATE pending_receipt SET
+                    extracted_amount = ?1,
+                    extracted_date = ?2,
+                    extracted_supplier = ?3,
+                    status = ?4,
+                    linked_transaction_id = ?5,
+                    flagged_for_review = ?6,
+                    account_scope = ?7,
+                    payment_kind = ?8,
+                    detail_source = 'manual',
+                    updated_at = ?9
+                 WHERE id = ?10",
+                libsql::params![
+                    parsed.amount_cents,
+                    parsed.date_utc,
+                    supplier,
+                    status,
+                    linked,
+                    if flagged { 1_i64 } else { 0 },
+                    details.scope.as_str(),
+                    details.payment.as_str(),
+                    now,
+                    id,
+                ],
+            )
+            .await?;
+        self.get_pending_receipt(id).await
+    }
+
+    /// Clear a wrong automatic link. The typed details and the OCR text stay.
+    pub async fn unlink_receipt(&self, id: i64) -> Result<Option<crate::models::PendingReceipt>> {
+        let Some(existing) = self.get_pending_receipt(id).await? else {
+            return Ok(None);
+        };
+        if let Some(linked) = existing.linked_transaction_id {
+            self.detach_receipt_photo(linked, &existing.photo_id)
+                .await?;
+        }
+        let status = if existing.payment_kind.as_deref() == Some("cash") {
+            "cash"
+        } else {
+            "unmatched"
+        };
+        self.conn
+            .execute(
+                "UPDATE pending_receipt
+                 SET linked_transaction_id = NULL, status = ?1, flagged_for_review = 1, updated_at = ?2
+                 WHERE id = ?3",
+                libsql::params![status, chrono::Utc::now().timestamp(), id],
+            )
+            .await?;
+        self.get_pending_receipt(id).await
+    }
+}
+
+/// Thumbnail bytes for a receipt photo. Immich first, then the copy saved at intake.
+pub async fn receipt_thumbnail(photo_id: &str) -> Result<(Vec<u8>, String)> {
+    if photo_id.is_empty()
+        || photo_id.contains('/')
+        || photo_id.contains('\\')
+        || photo_id.contains("..")
+    {
+        anyhow::bail!("bad photo id");
+    }
+    if let Ok(cfg) = ImmichConfig::from_env() {
+        match fetch_immich_thumbnail(&cfg, photo_id).await {
+            Ok(found) => return Ok(found),
+            Err(e) => tracing::warn!("immich thumbnail failed: {e:#}"),
+        }
+    }
+    if let Some(local) = read_local_receipt(photo_id) {
+        return Ok(local);
+    }
+    anyhow::bail!("thumbnail unavailable")
+}
+
+async fn fetch_immich_thumbnail(cfg: &ImmichConfig, photo_id: &str) -> Result<(Vec<u8>, String)> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .context("immich http client")?;
+    let mut last_err = None;
+    for size in ["thumbnail", "preview"] {
+        let path = format!("/api/assets/{photo_id}/thumbnail?size={size}");
+        match immich_send(&client, cfg, reqwest::Method::GET, &path, None).await {
+            Ok(resp) => {
+                let content_type = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("image/jpeg")
+                    .to_string();
+                let bytes = resp
+                    .bytes()
+                    .await
+                    .context("immich thumbnail body")?
+                    .to_vec();
+                if bytes.is_empty() || bytes.len() > 8_000_000 {
+                    anyhow::bail!("thumbnail size");
+                }
+                return Ok((bytes, normalize_image_type(&content_type)));
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("thumbnail unavailable")))
+}
+
+fn read_local_receipt(photo_id: &str) -> Option<(Vec<u8>, String)> {
+    let dir =
+        std::env::var("TALLY_RECEIPT_DIR").unwrap_or_else(|_| "/app/data/receipts".to_string());
+    for (ext, content_type) in [
+        ("jpg", "image/jpeg"),
+        ("png", "image/png"),
+        ("bin", "image/jpeg"),
+    ] {
+        let path = Path::new(&dir).join(format!("{photo_id}.{ext}"));
+        if let Ok(bytes) = std::fs::read(&path) {
+            if !bytes.is_empty() && bytes.len() <= 8_000_000 {
+                return Some((bytes, content_type.to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn normalize_image_type(content_type: &str) -> String {
+    let base = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if matches!(
+        base.as_str(),
+        "image/jpeg" | "image/png" | "image/webp" | "image/gif"
+    ) {
+        base
+    } else {
+        "image/jpeg".to_string()
     }
 }
 
@@ -1070,6 +1399,7 @@ mod tests {
             AccountScope::Business,
             &parsed(1850, day, PaymentKind::Account),
             "test",
+            "",
         )
         .await
         .unwrap();
@@ -1079,6 +1409,7 @@ mod tests {
             AccountScope::Business,
             &parsed(1851, day, PaymentKind::Account),
             "test",
+            "",
         )
         .await
         .unwrap();
@@ -1088,6 +1419,7 @@ mod tests {
             AccountScope::Business,
             &parsed(740, day, PaymentKind::Account),
             "test",
+            "",
         )
         .await
         .unwrap();
@@ -1430,5 +1762,431 @@ mod tests {
             assert!(body.get("updatedAfter").is_none());
             assert!(body["tagIds"].as_array().unwrap().len() == 1);
         }
+    }
+
+    fn blank() -> ParsedReceipt {
+        ParsedReceipt {
+            amount_cents: None,
+            date_utc: None,
+            supplier: None,
+            payment: PaymentKind::Unknown,
+        }
+    }
+
+    fn manual(
+        amount: Option<i64>,
+        day: Option<i64>,
+        supplier: &str,
+        payment: PaymentKind,
+        scope: AccountScope,
+    ) -> ManualDetails {
+        ManualDetails {
+            amount_cents: amount,
+            date_utc: day,
+            supplier: if supplier.is_empty() {
+                None
+            } else {
+                Some(supplier.into())
+            },
+            payment,
+            scope,
+        }
+    }
+
+    async fn receipt_id(db: &Db, photo_id: &str) -> i64 {
+        let mut rows = db
+            .conn
+            .query(
+                "SELECT id FROM pending_receipt WHERE photo_id = ?1",
+                libsql::params![photo_id],
+            )
+            .await
+            .unwrap();
+        rows.next().await.unwrap().unwrap().get(0).unwrap()
+    }
+
+    async fn stored_ocr(db: &Db, id: i64) -> (Option<String>, String) {
+        let mut rows = db
+            .conn
+            .query(
+                "SELECT ocr_text, detail_source FROM pending_receipt WHERE id = ?1",
+                libsql::params![id],
+            )
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        (row.get(0).unwrap(), row.get(1).unwrap())
+    }
+
+    #[test]
+    fn manual_amount_and_date_parse_and_empty_needs_details() {
+        assert_eq!(parse_manual_amount("").unwrap(), None);
+        assert_eq!(parse_manual_amount("18.50").unwrap(), Some(1850));
+        assert_eq!(parse_manual_amount("£4.2").unwrap(), Some(420));
+        assert!(parse_manual_amount("-1").is_err());
+        let day = ymd_midnight(2026, 11, 12).unwrap();
+        assert_eq!(parse_manual_date("2026-11-12").unwrap(), Some(day));
+        assert_eq!(parse_manual_date("").unwrap(), None);
+        assert!(parse_manual_date("12/11/2026").is_err());
+        assert!(needs_details(
+            None,
+            None,
+            None,
+            Some("unknown"),
+            Some("personal")
+        ));
+        assert!(!needs_details(
+            Some(1850),
+            Some(day),
+            Some("ACME"),
+            Some("account"),
+            Some("business")
+        ));
+        assert!(needs_details(
+            Some(1850),
+            Some(day),
+            Some("  "),
+            Some("account"),
+            Some("business")
+        ));
+    }
+
+    #[tokio::test]
+    async fn manual_save_links_exact_amount_within_three_days() {
+        let db = test_db().await;
+        let tide = db
+            .create_manual_account("Tide Current Account", "business_current", None)
+            .await
+            .unwrap();
+        let day = ymd_midnight(2026, 11, 12).unwrap();
+        let txn_id = db
+            .upsert_transaction(
+                tide.id,
+                "tl-manual",
+                day + 2 * 86_400,
+                "ACME",
+                1850,
+                "GBP",
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let penny = db
+            .upsert_transaction(
+                tide.id, "tl-penny", day, "OTHER", 1851, "GBP", false, false, None, None, None,
+                None, None, None,
+            )
+            .await
+            .unwrap();
+        ingest_parsed(
+            &db,
+            "photo-blank",
+            AccountScope::Business,
+            &blank(),
+            "immich",
+            "unreadable OCR line",
+        )
+        .await
+        .unwrap();
+        let id = receipt_id(&db, "photo-blank").await;
+        assert!(needs_details(
+            None,
+            None,
+            None,
+            Some("unknown"),
+            Some("business")
+        ));
+
+        let missed = db
+            .apply_manual_details(
+                id,
+                manual(
+                    Some(1851),
+                    Some(day + 4 * 86_400),
+                    "OTHER",
+                    PaymentKind::Account,
+                    AccountScope::Business,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(missed.status, "unmatched");
+        assert!(missed.flagged_for_review);
+        assert_eq!(missed.linked_transaction_id, None);
+        assert_eq!(missed.detail_source.as_deref(), Some("manual"));
+        let (ocr, source) = stored_ocr(&db, id).await;
+        assert_eq!(ocr.as_deref(), Some("unreadable OCR line"));
+        assert_eq!(source, "manual");
+
+        let linked = db
+            .apply_manual_details(
+                id,
+                manual(
+                    Some(1850),
+                    Some(day),
+                    "ACME",
+                    PaymentKind::Account,
+                    AccountScope::Business,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(linked.status, "matched");
+        assert!(!linked.flagged_for_review);
+        assert_eq!(linked.linked_transaction_id, Some(txn_id));
+        assert!(!needs_details(
+            linked.extracted_amount,
+            linked.extracted_date,
+            linked.extracted_supplier.as_deref(),
+            linked.payment_kind.as_deref(),
+            linked.account_scope.as_deref(),
+        ));
+        let photo: String = scalar_string(
+            &db,
+            "SELECT receipt_photo_id FROM transactions WHERE id = ?1",
+            txn_id,
+        )
+        .await;
+        assert_eq!(photo, "photo-blank");
+        let (ocr_after, _) = stored_ocr(&db, id).await;
+        assert_eq!(ocr_after.as_deref(), Some("unreadable OCR line"));
+        let penny_photo: Option<String> = {
+            let mut rows = db
+                .conn
+                .query(
+                    "SELECT receipt_photo_id FROM transactions WHERE id = ?1",
+                    libsql::params![penny],
+                )
+                .await
+                .unwrap();
+            rows.next().await.unwrap().unwrap().get(0).unwrap()
+        };
+        assert_eq!(penny_photo, None);
+    }
+
+    #[tokio::test]
+    async fn manual_save_records_cash_and_leaves_unmatched_card_flagged() {
+        let db = test_db().await;
+        let personal = db
+            .create_manual_account("Barclays Bank Account", "current", None)
+            .await
+            .unwrap();
+        let day = ymd_midnight(2026, 6, 2).unwrap();
+        db.upsert_transaction(
+            personal.id,
+            "barc-decoy",
+            day + 3600,
+            "MARKET",
+            420,
+            "GBP",
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        ingest_parsed(
+            &db,
+            "photo-cash",
+            AccountScope::Personal,
+            &blank(),
+            "immich",
+            "TOTAL not read",
+        )
+        .await
+        .unwrap();
+        let cash_id = receipt_id(&db, "photo-cash").await;
+        let cash = db
+            .apply_manual_details(
+                cash_id,
+                manual(
+                    Some(420),
+                    Some(day),
+                    "MARKET STALL",
+                    PaymentKind::Cash,
+                    AccountScope::Personal,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cash.status, "cash");
+        assert!(!cash.flagged_for_review);
+        assert_eq!(cash.linked_transaction_id, None);
+        assert_eq!(cash.detail_source.as_deref(), Some("manual"));
+        assert_eq!(cash.payment_kind.as_deref(), Some("cash"));
+        let (ocr, _) = stored_ocr(&db, cash_id).await;
+        assert_eq!(ocr.as_deref(), Some("TOTAL not read"));
+        let decoy: Option<String> = {
+            let mut rows = db
+                .conn
+                .query(
+                    "SELECT receipt_photo_id FROM transactions WHERE provider_txn_id = 'barc-decoy'",
+                    (),
+                )
+                .await
+                .unwrap();
+            rows.next().await.unwrap().unwrap().get(0).unwrap()
+        };
+        assert_eq!(decoy, None);
+
+        ingest_parsed(
+            &db,
+            "photo-card",
+            AccountScope::Personal,
+            &blank(),
+            "immich",
+            "card OCR",
+        )
+        .await
+        .unwrap();
+        let card_id = receipt_id(&db, "photo-card").await;
+        let card = db
+            .apply_manual_details(
+                card_id,
+                manual(
+                    Some(740),
+                    Some(day),
+                    "CORNER SHOP",
+                    PaymentKind::Account,
+                    AccountScope::Personal,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(card.status, "unmatched");
+        assert!(card.flagged_for_review);
+        assert_eq!(card.linked_transaction_id, None);
+        assert_eq!(card.detail_source.as_deref(), Some("manual"));
+        let (card_ocr, _) = stored_ocr(&db, card_id).await;
+        assert_eq!(card_ocr.as_deref(), Some("card OCR"));
+        assert!(!needs_details(
+            card.extracted_amount,
+            card.extracted_date,
+            card.extracted_supplier.as_deref(),
+            card.payment_kind.as_deref(),
+            card.account_scope.as_deref(),
+        ));
+    }
+
+    #[tokio::test]
+    async fn manual_unlink_clears_a_wrong_link_and_save_relinks() {
+        let db = test_db().await;
+        let tide = db
+            .create_manual_account("Tide Current Account", "business_current", None)
+            .await
+            .unwrap();
+        let day = ymd_midnight(2026, 11, 12).unwrap();
+        let first = db
+            .upsert_transaction(
+                tide.id, "tl-first", day, "FIRST", 1000, "GBP", false, false, None, None, None,
+                None, None, None,
+            )
+            .await
+            .unwrap();
+        let second = db
+            .upsert_transaction(
+                tide.id,
+                "tl-second",
+                day,
+                "SECOND",
+                2500,
+                "GBP",
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        ingest_parsed(
+            &db,
+            "photo-relink",
+            AccountScope::Business,
+            &blank(),
+            "immich",
+            "keep me",
+        )
+        .await
+        .unwrap();
+        let id = receipt_id(&db, "photo-relink").await;
+        let linked = db
+            .apply_manual_details(
+                id,
+                manual(
+                    Some(1000),
+                    Some(day),
+                    "FIRST",
+                    PaymentKind::Account,
+                    AccountScope::Business,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(linked.linked_transaction_id, Some(first));
+
+        let cleared = db.unlink_receipt(id).await.unwrap().unwrap();
+        assert_eq!(cleared.linked_transaction_id, None);
+        assert_eq!(cleared.status, "unmatched");
+        assert!(cleared.flagged_for_review);
+        assert_eq!(cleared.extracted_amount, Some(1000));
+        assert_eq!(stored_ocr(&db, id).await.0.as_deref(), Some("keep me"));
+        let gone: Option<String> = {
+            let mut rows = db
+                .conn
+                .query(
+                    "SELECT receipt_photo_id FROM transactions WHERE id = ?1",
+                    libsql::params![first],
+                )
+                .await
+                .unwrap();
+            rows.next().await.unwrap().unwrap().get(0).unwrap()
+        };
+        assert_eq!(gone, None);
+
+        let relinked = db
+            .apply_manual_details(
+                id,
+                manual(
+                    Some(2500),
+                    Some(day),
+                    "SECOND",
+                    PaymentKind::Account,
+                    AccountScope::Business,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(relinked.linked_transaction_id, Some(second));
+        assert_eq!(relinked.status, "matched");
+        assert!(!relinked.flagged_for_review);
+        let photo: String = scalar_string(
+            &db,
+            "SELECT receipt_photo_id FROM transactions WHERE id = ?1",
+            second,
+        )
+        .await;
+        assert_eq!(photo, "photo-relink");
     }
 }

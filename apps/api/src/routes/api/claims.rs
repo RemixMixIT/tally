@@ -7,6 +7,8 @@
 //! Creating a pending receipt is the receipt module (B4–B6), not this route.
 
 use crate::claims::{self, is_dual};
+use crate::models::PendingReceipt;
+use crate::receipt;
 use crate::AppState;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -15,24 +17,59 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-pub async fn list(State(state): State<Arc<AppState>>) -> Result<Json<Value>, (StatusCode, String)> {
+#[derive(Debug, Deserialize)]
+pub struct ListQuery {
+    /// `1` keeps only receipts that still need amount, date, merchant, payment, or scope.
+    pub needs_details: Option<String>,
+}
+
+pub fn receipt_json(r: &PendingReceipt) -> Value {
+    json!({
+        "id": r.id,
+        "photo_id": r.photo_id,
+        "extracted_amount": r.extracted_amount,
+        "extracted_date": r.extracted_date,
+        "extracted_supplier": r.extracted_supplier,
+        "status": r.status,
+        "linked_transaction_id": r.linked_transaction_id,
+        "flagged_for_review": r.flagged_for_review,
+        "account_scope": r.account_scope,
+        "payment_kind": r.payment_kind,
+        "detail_source": r.detail_source,
+        "ocr_text": r.ocr_text,
+        "needs_details": receipt::needs_details(
+            r.extracted_amount,
+            r.extracted_date,
+            r.extracted_supplier.as_deref(),
+            r.payment_kind.as_deref(),
+            r.account_scope.as_deref(),
+        ),
+        "claim_flags": r.claim_flags,
+        "dual": is_dual(&r.claim_flags),
+        "created_at": r.created_at,
+        "updated_at": r.updated_at,
+    })
+}
+
+pub async fn list(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
     let rows = state.db.list_pending_receipts().await.map_err(internal)?;
+    let only_gaps = matches!(query.needs_details.as_deref(), Some("1") | Some("true"));
     let pending_receipts: Vec<Value> = rows
         .iter()
-        .map(|r| {
-            json!({
-                "id": r.id,
-                "photo_id": r.photo_id,
-                "extracted_amount": r.extracted_amount,
-                "extracted_date": r.extracted_date,
-                "status": r.status,
-                "linked_transaction_id": r.linked_transaction_id,
-                "claim_flags": r.claim_flags,
-                "dual": is_dual(&r.claim_flags),
-                "created_at": r.created_at,
-                "updated_at": r.updated_at,
-            })
+        .filter(|r| {
+            !only_gaps
+                || receipt::needs_details(
+                    r.extracted_amount,
+                    r.extracted_date,
+                    r.extracted_supplier.as_deref(),
+                    r.payment_kind.as_deref(),
+                    r.account_scope.as_deref(),
+                )
         })
+        .map(receipt_json)
         .collect();
     Ok(Json(json!({ "pending_receipts": pending_receipts })))
 }
@@ -63,20 +100,7 @@ pub async fn patch(
         .await
         .map_err(internal)?
         .ok_or((StatusCode::NOT_FOUND, "pending receipt not found".into()))?;
-    Ok(Json(json!({
-        "pending_receipt": {
-            "id": row.id,
-            "photo_id": row.photo_id,
-            "extracted_amount": row.extracted_amount,
-            "extracted_date": row.extracted_date,
-            "status": row.status,
-            "linked_transaction_id": row.linked_transaction_id,
-            "claim_flags": row.claim_flags,
-            "dual": is_dual(&row.claim_flags),
-            "created_at": row.created_at,
-            "updated_at": row.updated_at,
-        }
-    })))
+    Ok(Json(json!({ "pending_receipt": receipt_json(&row) })))
 }
 
 fn internal<E: std::fmt::Display>(e: E) -> (StatusCode, String) {

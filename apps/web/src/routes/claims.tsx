@@ -48,6 +48,11 @@ function ClaimsPage() {
             Transactions
           </Link>
           . A receipt that is still waiting for a statement is marked here.
+          Missing amount, date, or merchant is filled on{" "}
+          <Link to="/receipts" className="underline">
+            Receipts
+          </Link>
+          .
         </p>
       </header>
 

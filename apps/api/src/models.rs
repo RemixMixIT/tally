@@ -402,8 +402,16 @@ pub struct PendingReceipt {
     pub photo_id: String,
     pub extracted_amount: Option<i64>,
     pub extracted_date: Option<i64>,
+    pub extracted_supplier: Option<String>,
     pub status: String,
     pub linked_transaction_id: Option<i64>,
+    pub flagged_for_review: bool,
+    pub account_scope: Option<String>,
+    pub payment_kind: Option<String>,
+    /// `ocr` or `manual`. Null only if the column is absent.
+    pub detail_source: Option<String>,
+    /// Original OCR text. A hand edit does not replace this.
+    pub ocr_text: Option<String>,
     #[serde(default)]
     pub claim_flags: Vec<String>,
     pub created_at: i64,
@@ -418,8 +426,17 @@ impl FromLibsqlRow for PendingReceipt {
             photo_id: col!(c, row, "photo_id"),
             extracted_amount: col_opt!(c, row, "extracted_amount"),
             extracted_date: col_opt!(c, row, "extracted_date"),
+            extracted_supplier: col_opt!(c, row, "extracted_supplier"),
             status: col!(c, row, "status"),
             linked_transaction_id: col_opt!(c, row, "linked_transaction_id"),
+            flagged_for_review: match c.idx("flagged_for_review") {
+                Some(i) => row.get::<i64>(i).unwrap_or(1) != 0,
+                None => true,
+            },
+            account_scope: col_opt!(c, row, "account_scope"),
+            payment_kind: col_opt!(c, row, "payment_kind"),
+            detail_source: col_opt!(c, row, "detail_source"),
+            ocr_text: col_opt!(c, row, "ocr_text"),
             claim_flags: {
                 let raw: Option<String> = col_opt!(c, row, "claim_flags");
                 crate::claims::parse_stored(raw.as_deref())

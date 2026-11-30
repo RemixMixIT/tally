@@ -206,6 +206,18 @@ pub fn router(state: Arc<AppState>) -> Router {
             patch(api::claims::patch),
         )
         .route(
+            "/pending-receipts/{id}/details",
+            put(api::receipt_details::save),
+        )
+        .route(
+            "/pending-receipts/{id}/unlink",
+            post(api::receipt_details::unlink),
+        )
+        .route(
+            "/pending-receipts/{id}/image",
+            get(api::receipt_details::image),
+        )
+        .route(
             "/claim-packs",
             get(api::claims::list_packs).post(api::claims::generate),
         )

@@ -26,6 +26,7 @@ import {
   Scale,
   Tags,
   Flag,
+  Receipt,
   PieChart,
   Sparkles,
   BarChart3,
@@ -102,6 +103,9 @@ function RootLayout() {
             icon={<ReceiptText className="size-[18px]" />}
           >
             Transactions
+          </NavItem>
+          <NavItem to="/receipts" icon={<Receipt className="size-[18px]" />}>
+            Receipts
           </NavItem>
           <NavItem to="/claims" icon={<Flag className="size-[18px]" />}>
             Claims
