@@ -320,6 +320,10 @@ fn plan_submit(
     })
 }
 
+pub fn folder_name_matches(display: &str, wanted: &str) -> bool {
+    display.trim().eq_ignore_ascii_case(wanted.trim())
+}
+
 async fn find_folder<G: GraphClient + Send>(
     graph: &mut G,
     parent: &str,
@@ -331,7 +335,7 @@ async fn find_folder<G: GraphClient + Send>(
         if let Some(rows) = page.get("value").and_then(|v| v.as_array()) {
             for row in rows {
                 let display = row.get("displayName").and_then(|v| v.as_str()).unwrap_or("");
-                if display == name {
+                if folder_name_matches(display, name) {
                     return row
                         .get("id")
                         .and_then(|v| v.as_str())
@@ -947,6 +951,13 @@ MIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nCafe North\r\nTotal 12.40\r
         let err = run_adapter(&row, &mut graph, &mut sink, &dir).await.unwrap_err();
         assert_eq!(err, "CEN channel refused");
         assert!(graph.calls.is_empty());
+    }
+
+    #[test]
+    fn folder_match_ignores_ascii_case() {
+        assert!(folder_name_matches("Tally Receipts", "Tally receipts"));
+        assert!(folder_name_matches("  tally receipts  ", "Tally receipts"));
+        assert!(!folder_name_matches("Receipts", "Tally receipts"));
     }
 
     #[test]
