@@ -19,5 +19,6 @@ pub mod transactions;
 pub mod capital_on_tap;
 pub mod claims;
 pub mod manual_expenses;
+pub mod trip_claims;
 pub mod receipt_details;
 pub mod vanquis;

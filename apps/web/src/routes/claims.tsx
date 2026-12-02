@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Flag } from "lucide-react";
 import { ClaimFlagToggles } from "@/components/ClaimFlagToggles";
 import { AddManualExpense } from "@/components/ManualExpenseForm";
+import { TripClaimWizard } from "@/components/TripClaimWizard";
 import { api } from "@/lib/api";
 import { formatDate, formatMoney } from "@/lib/format";
 
@@ -59,6 +60,7 @@ function ClaimsPage() {
         </p>
       </header>
 
+      <TripClaimWizard />
       <AddManualExpense className="mb-4" />
 
       {receipts.isLoading && <p className="text-sm text-mid">Loading</p>}
@@ -130,10 +132,20 @@ interface ClaimPackRow {
   party: string;
   total: string;
   lines: PackLine[];
+  kind?: string;
+  status?: string;
+  label?: string | null;
+  client_name?: string | null;
+  trip_start?: string | null;
+  trip_end?: string | null;
 }
 
 function ClaimPacks() {
   const qc = useQueryClient();
+  const finalise = useMutation({
+    mutationFn: (id: string) => api.post(`/api/claim-packs/${encodeURIComponent(id)}/finalise`),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["claim-packs"] }),
+  });
   const packs = useQuery({
     queryKey: ["claim-packs"],
     queryFn: () =>
@@ -186,8 +198,14 @@ function ClaimPacks() {
             <div className="flex flex-wrap items-baseline justify-between gap-2 mb-3">
               <div>
                 <span className={pack.party === "RemixMix" ? "pill-green" : "pill-orange"}>
-                  {pack.party}
+                  {pack.kind === "trip" ? pack.client_name || "Trip" : pack.party}
                 </span>
+                {pack.kind === "trip" && (
+                  <p className="text-sm mt-1">
+                    {pack.trip_start} to {pack.trip_end}
+                    {pack.label ? ` · ${pack.label}` : ""} · {pack.status}
+                  </p>
+                )}
                 <p className="text-xs text-mid mono mt-2">{pack.id}</p>
               </div>
               <p className="font-semibold mono">{pack.total}</p>
@@ -199,6 +217,19 @@ function ClaimPacks() {
               <a className="underline ml-3" href={`/api/claim-packs/${encodeURIComponent(pack.id)}?format=md`}>
                 Markdown
               </a>
+              <a className="underline ml-3" href={`/api/claim-packs/${encodeURIComponent(pack.id)}/evidence.zip`}>
+                Evidence zip
+              </a>
+              {pack.kind === "trip" && pack.status === "draft" && (
+                <button
+                  type="button"
+                  className="btn-secondary text-sm ml-3"
+                  disabled={finalise.isPending}
+                  onClick={() => finalise.mutate(pack.id)}
+                >
+                  Finalise
+                </button>
+              )}
             </p>
             <table className="w-full text-sm">
               <thead>

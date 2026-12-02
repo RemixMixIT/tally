@@ -9,6 +9,7 @@ mod bill_match;
 mod capital_on_tap;
 mod claim_packs;
 mod claims;
+mod trip_claims;
 mod clients;
 mod crypto;
 mod db;

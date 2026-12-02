@@ -225,7 +225,33 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/claim-packs",
             get(api::claims::list_packs).post(api::claims::generate),
         )
-        .route("/claim-packs/{id}", get(api::claims::show_pack))
+        .route(
+            "/claim-clients",
+            get(api::trip_claims::list_clients).post(api::trip_claims::create_client),
+        )
+        .route(
+            "/claim-clients/{id}",
+            put(api::trip_claims::update_client),
+        )
+        .route(
+            "/claims/trip-candidates",
+            get(api::trip_claims::candidates),
+        )
+        .route("/claim-packs/trip", post(api::trip_claims::create_trip))
+        .route(
+            "/claim-packs/{id}",
+            get(api::claims::show_pack)
+                .put(api::trip_claims::update_trip)
+                .delete(api::trip_claims::delete_trip),
+        )
+        .route(
+            "/claim-packs/{id}/finalise",
+            post(api::trip_claims::finalise),
+        )
+        .route(
+            "/claim-packs/{id}/evidence.zip",
+            get(api::trip_claims::evidence_zip),
+        )
         .route(
             "/manual-expenses",
             get(api::manual_expenses::list).post(api::manual_expenses::create),

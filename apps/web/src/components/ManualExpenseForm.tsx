@@ -57,7 +57,13 @@ function errorText(err: unknown): string {
   return "Could not save";
 }
 
-export function AddManualExpense({ className }: { className?: string }) {
+export function AddManualExpense({
+  className,
+  onSaved,
+}: {
+  className?: string;
+  onSaved?: () => void;
+}) {
   const [open, setOpen] = useState(false);
   return (
     <div className={className}>
@@ -66,7 +72,7 @@ export function AddManualExpense({ className }: { className?: string }) {
       </button>
       {open && (
         <div className="card p-4 mt-3">
-          <ManualExpenseForm onDone={() => setOpen(false)} />
+          <ManualExpenseForm onDone={() => setOpen(false)} onSaved={onSaved} />
         </div>
       )}
     </div>
@@ -76,9 +82,11 @@ export function AddManualExpense({ className }: { className?: string }) {
 export function ManualExpenseForm({
   row,
   onDone,
+  onSaved,
 }: {
   row?: ManualExpenseRow;
   onDone?: () => void;
+  onSaved?: () => void;
 }) {
   const qc = useQueryClient();
   const categories = useQuery({
@@ -123,6 +131,7 @@ export function ManualExpenseForm({
       setDuplicates(result.duplicates ?? []);
       qc.invalidateQueries({ queryKey: ["pending-receipts"] });
       qc.invalidateQueries({ queryKey: ["claim-packs"] });
+      onSaved?.();
     },
   });
 

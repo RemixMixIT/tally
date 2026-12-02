@@ -163,7 +163,7 @@ fn internal<E: std::fmt::Display>(e: E) -> (StatusCode, String) {
     (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}"))
 }
 
-fn pack_json(pack: &crate::claim_packs::ClaimPack) -> Value {
+pub(crate) fn pack_json(pack: &crate::claim_packs::ClaimPack) -> Value {
     json!({
         "id": pack.id,
         "party": pack.party,
@@ -171,6 +171,13 @@ fn pack_json(pack: &crate::claim_packs::ClaimPack) -> Value {
         "total_cents": pack.total_cents,
         "total": pack.total,
         "lines": pack.lines,
+        "kind": pack.kind,
+        "client_id": pack.client_id,
+        "client_name": pack.client_name,
+        "trip_start": pack.trip_start,
+        "trip_end": pack.trip_end,
+        "label": pack.label,
+        "status": pack.status,
     })
 }
 

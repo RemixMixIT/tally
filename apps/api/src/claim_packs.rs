@@ -23,6 +23,8 @@ pub struct ClaimSource {
     pub receipt_link: String,
     pub flags: Vec<String>,
     pub linked_transaction_id: Option<i64>,
+    pub claim_pack_id: Option<String>,
+    pub claim_pack_id_2: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -45,6 +47,13 @@ pub struct ClaimPack {
     pub lines: Vec<PackLine>,
     pub total_cents: i64,
     pub total: String,
+    pub kind: String,
+    pub client_id: Option<i64>,
+    pub client_name: Option<String>,
+    pub trip_start: Option<String>,
+    pub trip_end: Option<String>,
+    pub label: Option<String>,
+    pub status: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +154,13 @@ fn finish_pack(id: String, party: &str, created_at: i64, lines: Vec<PackLine>) -
         total: format_gbp(total_cents),
         total_cents,
         lines,
+        kind: "standard".into(),
+        client_id: None,
+        client_name: None,
+        trip_start: None,
+        trip_end: None,
+        label: None,
+        status: "final".into(),
     }
 }
 
@@ -209,7 +225,22 @@ fn csv_field(value: &str) -> String {
 }
 
 pub fn render_csv(pack: &ClaimPack) -> String {
-    let mut out = String::from("pack_id,party,amount,date,supplier,category,receipt_link\n");
+    let mut out = String::new();
+    if pack.kind == "trip" {
+        let dates = match (&pack.trip_start, &pack.trip_end) {
+            (Some(start), Some(end)) => format!("{start} to {end}"),
+            (Some(start), None) => start.clone(),
+            (None, Some(end)) => end.clone(),
+            (None, None) => String::new(),
+        };
+        out.push_str(&format!(
+            "client,{}\ndates,{}\nlabel,{}\n",
+            csv_field(pack.client_name.as_deref().unwrap_or("")),
+            csv_field(&dates),
+            csv_field(pack.label.as_deref().unwrap_or("")),
+        ));
+    }
+    out.push_str("pack_id,party,amount,date,supplier,category,receipt_link\n");
     for line in &pack.lines {
         out.push_str(&format!(
             "{},{},{},{},{},{},{}\n",
@@ -226,7 +257,22 @@ pub fn render_csv(pack: &ClaimPack) -> String {
 }
 
 pub fn render_markdown(pack: &ClaimPack) -> String {
-    let mut out = format!("# Claim pack {}\n\nParty: {}\n\n", pack.id, pack.party);
+    let mut out = format!("# Claim pack {}\n\n", pack.id);
+    if pack.kind == "trip" {
+        let dates = match (&pack.trip_start, &pack.trip_end) {
+            (Some(start), Some(end)) => format!("{start} to {end}"),
+            (Some(start), None) => start.clone(),
+            (None, Some(end)) => end.clone(),
+            (None, None) => String::new(),
+        };
+        out.push_str(&format!(
+            "Client: {}\nDates: {}\nLabel: {}\n\n",
+            pack.client_name.as_deref().unwrap_or(""),
+            dates,
+            pack.label.as_deref().unwrap_or(""),
+        ));
+    }
+    out.push_str(&format!("Party: {}\n\n", pack.party));
     out.push_str("| Amount | Date | Supplier | Category | Receipt link |\n");
     out.push_str("| --- | --- | --- | --- | --- |\n");
     for line in &pack.lines {
@@ -266,7 +312,9 @@ pub async fn load_sources(db: &Db) -> Result<Vec<ClaimSource>> {
                     COALESCE(NULLIF(t.merchant_name, ''), NULLIF(t.counterparty_name, ''), t.description, ''),
                     COALESCE(c.name, ''),
                     t.receipt_photo_id,
-                    t.claim_flags
+                    t.claim_flags,
+                    t.claim_pack_id,
+                    t.claim_pack_id_2
              FROM transactions t
              LEFT JOIN categories c ON c.id = t.category_id
              WHERE t.claim_flags IS NOT NULL
@@ -290,6 +338,8 @@ pub async fn load_sources(db: &Db) -> Result<Vec<ClaimSource>> {
             receipt_link: receipt_link(row.get::<Option<String>>(5)?.as_deref()),
             flags,
             linked_transaction_id: None,
+            claim_pack_id: row.get(7)?,
+            claim_pack_id_2: row.get(8)?,
         });
     }
 
@@ -307,7 +357,7 @@ pub async fn load_sources(db: &Db) -> Result<Vec<ClaimSource>> {
     let sql = format!(
         "SELECT p.id, COALESCE(p.extracted_amount, 0), p.extracted_date, {supplier_sql},
                 p.photo_id, p.claim_flags, COALESCE(c.name, ''), p.primary_file_id, p.source,
-                p.linked_transaction_id
+                p.linked_transaction_id, p.claim_pack_id, p.claim_pack_id_2
          FROM pending_receipt p
          LEFT JOIN categories c ON c.id = p.category_id
          WHERE p.claim_flags IS NOT NULL
@@ -339,6 +389,8 @@ pub async fn load_sources(db: &Db) -> Result<Vec<ClaimSource>> {
             ),
             flags,
             linked_transaction_id,
+            claim_pack_id: row.get(10)?,
+            claim_pack_id_2: row.get(11)?,
         });
     }
     let linked_txns: std::collections::HashSet<i64> = sources
@@ -357,18 +409,41 @@ pub async fn load_sources(db: &Db) -> Result<Vec<ClaimSource>> {
 
 pub async fn save_packs(db: &Db, set: &PackSet) -> Result<()> {
     let tx = db.conn.transaction().await.context("begin claim pack tx")?;
-    tx.execute("DELETE FROM claim_pack_line", ()).await?;
-    tx.execute("DELETE FROM claim_pack", ()).await?;
+    let mut trip_ids = std::collections::HashSet::new();
+    let mut trip_rows = tx
+        .query("SELECT id FROM claim_pack WHERE kind = 'trip'", ())
+        .await?;
+    while let Some(row) = trip_rows.next().await? {
+        trip_ids.insert(row.get::<String>(0)?);
+    }
     tx.execute(
-        "UPDATE transactions SET claim_pack_id = NULL, claim_pack_id_2 = NULL",
+        "DELETE FROM claim_pack_line
+         WHERE pack_id IN (SELECT id FROM claim_pack WHERE kind = 'standard')",
         (),
     )
     .await?;
-    tx.execute(
-        "UPDATE pending_receipt SET claim_pack_id = NULL, claim_pack_id_2 = NULL",
-        (),
-    )
-    .await?;
+    tx.execute("DELETE FROM claim_pack WHERE kind = 'standard'", ())
+        .await?;
+    for table in ["transactions", "pending_receipt"] {
+        tx.execute(
+            &format!(
+                "UPDATE {table} SET claim_pack_id = NULL
+                 WHERE claim_pack_id IS NOT NULL
+                   AND claim_pack_id NOT IN (SELECT id FROM claim_pack)"
+            ),
+            (),
+        )
+        .await?;
+        tx.execute(
+            &format!(
+                "UPDATE {table} SET claim_pack_id_2 = NULL
+                 WHERE claim_pack_id_2 IS NOT NULL
+                   AND claim_pack_id_2 NOT IN (SELECT id FROM claim_pack)"
+            ),
+            (),
+        )
+        .await?;
+    }
     for pack in &set.packs {
         tx.execute(
             "INSERT INTO claim_pack (id, party, created_at) VALUES (?1, ?2, ?3)",
@@ -395,7 +470,49 @@ pub async fn save_packs(db: &Db, set: &PackSet) -> Result<()> {
             .await?;
         }
     }
+    let remix_ids: std::collections::HashSet<String> = set
+        .packs
+        .iter()
+        .filter(|pack| pack.party == REMIXMIX)
+        .map(|pack| pack.id.clone())
+        .collect();
     for assignment in &set.assignments {
+        let read_sql = if assignment.kind == "pending_receipt" {
+            "SELECT claim_pack_id, claim_pack_id_2 FROM pending_receipt WHERE id = ?1"
+        } else {
+            "SELECT claim_pack_id, claim_pack_id_2 FROM transactions WHERE id = ?1"
+        };
+        let mut current = tx
+            .query(read_sql, libsql::params![assignment.id])
+            .await?;
+        let (cur1, cur2) = if let Some(row) = current.next().await? {
+            (
+                row.get::<Option<String>>(0)?,
+                row.get::<Option<String>>(1)?,
+            )
+        } else {
+            (None, None)
+        };
+        let trip = [cur1, cur2]
+            .into_iter()
+            .flatten()
+            .find(|id| trip_ids.contains(id));
+        let (slot1, slot2) = if let Some(trip) = trip {
+            if assignment
+                .claim_pack_id
+                .as_ref()
+                .is_some_and(|id| remix_ids.contains(id))
+            {
+                (assignment.claim_pack_id.clone(), Some(trip))
+            } else {
+                (Some(trip), None)
+            }
+        } else {
+            (
+                assignment.claim_pack_id.clone(),
+                assignment.claim_pack_id_2.clone(),
+            )
+        };
         let sql = if assignment.kind == "pending_receipt" {
             "UPDATE pending_receipt SET claim_pack_id = ?1, claim_pack_id_2 = ?2 WHERE id = ?3"
         } else {
@@ -403,11 +520,7 @@ pub async fn save_packs(db: &Db, set: &PackSet) -> Result<()> {
         };
         tx.execute(
             sql,
-            libsql::params![
-                assignment.claim_pack_id.clone(),
-                assignment.claim_pack_id_2.clone(),
-                assignment.id,
-            ],
+            libsql::params![slot1, slot2, assignment.id],
         )
         .await?;
     }
@@ -420,8 +533,11 @@ pub async fn list_saved_packs(db: &Db) -> Result<Vec<ClaimPack>> {
     let mut rows = db
         .conn
         .query(
-            "SELECT id, party, created_at FROM claim_pack
-             ORDER BY created_at, CASE party WHEN 'RemixMix' THEN 0 ELSE 1 END, id",
+            "SELECT p.id, p.party, p.created_at, p.kind, p.client_id, p.trip_start, p.trip_end,
+                    p.label, p.status, c.name
+             FROM claim_pack p
+             LEFT JOIN claim_client c ON c.id = p.client_id
+             ORDER BY p.created_at, CASE p.party WHEN 'RemixMix' THEN 0 ELSE 1 END, p.id",
             (),
         )
         .await?;
@@ -451,13 +567,60 @@ pub async fn list_saved_packs(db: &Db) -> Result<Vec<ClaimPack>> {
         }
         let party: String = row.get(1)?;
         let created_at: i64 = row.get(2)?;
-        packs.push(finish_pack(id, &party, created_at, lines));
+        let mut pack = finish_pack(id, &party, created_at, lines);
+        pack.kind = row.get(3)?;
+        pack.client_id = row.get(4)?;
+        pack.trip_start = row.get(5)?;
+        pack.trip_end = row.get(6)?;
+        pack.label = row.get(7)?;
+        pack.status = row.get(8)?;
+        pack.client_name = row.get(9)?;
+        packs.push(pack);
     }
     Ok(packs)
 }
 
+/// A trip pack already holds the client claim. Prepare packs must not put that
+/// item on a second Client-X pack. A RemixMix flag still gets a RemixMix pack.
+fn without_trip_client_flags(
+    sources: Vec<ClaimSource>,
+    trip_ids: &std::collections::HashSet<String>,
+) -> Vec<ClaimSource> {
+    let mut kept = Vec::new();
+    for mut source in sources {
+        let on_trip = source
+            .claim_pack_id
+            .as_ref()
+            .is_some_and(|id| trip_ids.contains(id))
+            || source
+                .claim_pack_id_2
+                .as_ref()
+                .is_some_and(|id| trip_ids.contains(id));
+        if on_trip {
+            source.flags.retain(|flag| flag == REMIXMIX);
+        }
+        if source
+            .flags
+            .iter()
+            .any(|flag| flag == REMIXMIX || flag == CLIENT)
+        {
+            kept.push(source);
+        }
+    }
+    kept
+}
+
 pub async fn generate(db: &Db, created_at: i64) -> Result<PackSet> {
     let sources = load_sources(db).await?;
+    let mut trip_ids = std::collections::HashSet::new();
+    let mut rows = db
+        .conn
+        .query("SELECT id FROM claim_pack WHERE kind = 'trip'", ())
+        .await?;
+    while let Some(row) = rows.next().await? {
+        trip_ids.insert(row.get::<String>(0)?);
+    }
+    let sources = without_trip_client_flags(sources, &trip_ids);
     let set = build_packs(&sources, created_at);
     save_packs(db, &set).await?;
     Ok(set)

@@ -1128,6 +1128,10 @@ impl Db {
                 ],
             )
             .await?;
+        if let Some(transaction_id) = linked {
+            self.copy_receipt_claim_to_transaction(id, transaction_id)
+                .await?;
+        }
         self.get_pending_receipt(id).await
     }
 
@@ -1345,11 +1349,92 @@ impl Db {
             .await
             .map_err(write_db)?
             .ok_or(ManualWriteError::NotFound)?;
+        if let Some(transaction_id) = row.linked_transaction_id {
+            self.copy_receipt_claim_to_transaction(id, transaction_id)
+                .await
+                .map_err(write_db)?;
+        }
         let duplicates = self
             .duplicate_expenses(input.amount_cents, input.date_utc, id)
             .await
             .map_err(write_db)?;
         Ok(ManualExpenseSaved { row, duplicates })
+    }
+
+    /// The pack line stays on the receipt. The statement row takes its flags and pack ids
+    /// so the pair is not packed again.
+    pub async fn copy_receipt_claim_to_transaction(
+        &self,
+        receipt_id: i64,
+        transaction_id: i64,
+    ) -> Result<()> {
+        let mut receipt_rows = self
+            .conn
+            .query(
+                "SELECT claim_flags, claim_pack_id, claim_pack_id_2
+                 FROM pending_receipt WHERE id = ?1",
+                libsql::params![receipt_id],
+            )
+            .await?;
+        let Some(receipt) = receipt_rows.next().await? else {
+            return Ok(());
+        };
+        let receipt_flags: Option<String> = receipt.get(0)?;
+        let receipt_pack: Option<String> = receipt.get(1)?;
+        let receipt_pack_2: Option<String> = receipt.get(2)?;
+        if receipt_flags.is_none() && receipt_pack.is_none() && receipt_pack_2.is_none() {
+            return Ok(());
+        }
+        let mut txn_rows = self
+            .conn
+            .query(
+                "SELECT claim_flags, claim_pack_id, claim_pack_id_2
+                 FROM transactions WHERE id = ?1",
+                libsql::params![transaction_id],
+            )
+            .await?;
+        let Some(txn) = txn_rows.next().await? else {
+            return Ok(());
+        };
+        let txn_flags: Option<String> = txn.get(0)?;
+        let txn_pack: Option<String> = txn.get(1)?;
+        let txn_pack_2: Option<String> = txn.get(2)?;
+        let mut union = crate::claims::parse_stored(txn_flags.as_deref());
+        for flag in crate::claims::parse_stored(receipt_flags.as_deref()) {
+            if !union.iter().any(|existing| existing == &flag) {
+                union.push(flag);
+            }
+        }
+        let stored = crate::claims::normalize_claim_flags(&union).unwrap_or(None);
+        let (slot1, slot2) = if txn_pack.is_none() && txn_pack_2.is_none() {
+            (receipt_pack, receipt_pack_2)
+        } else {
+            let mut slots = [txn_pack, txn_pack_2];
+            for pack in [receipt_pack, receipt_pack_2].into_iter().flatten() {
+                if slots.iter().flatten().any(|slot| slot == &pack) {
+                    continue;
+                }
+                if let Some(empty) = slots.iter_mut().find(|slot| slot.is_none()) {
+                    *empty = Some(pack);
+                }
+            }
+            (slots[0].clone(), slots[1].clone())
+        };
+        self.conn
+            .execute(
+                "UPDATE transactions
+                 SET claim_flags = ?1, claim_pack_id = ?2, claim_pack_id_2 = ?3, updated_at = ?4
+                 WHERE id = ?5",
+                libsql::params![
+                    stored,
+                    slot1,
+                    slot2,
+                    chrono::Utc::now().timestamp(),
+                    transaction_id
+                ],
+            )
+            .await?;
+        Ok(())
     }
 
     pub async fn void_manual_expense(
@@ -1455,7 +1540,8 @@ impl Db {
                     continue;
                 }
                 let now = chrono::Utc::now().timestamp();
-                self.conn
+                let n = self
+                    .conn
                     .execute(
                         "UPDATE pending_receipt
                          SET status = 'matched', linked_transaction_id = ?1,
@@ -1463,6 +1549,11 @@ impl Db {
                          WHERE id = ?3 AND linked_transaction_id IS NULL AND voided_at IS NULL",
                         libsql::params![transaction_id, now, id],
                     )
+                    .await?;
+                if n == 0 {
+                    continue;
+                }
+                self.copy_receipt_claim_to_transaction(id, transaction_id)
                     .await?;
                 linked += 1;
             }
