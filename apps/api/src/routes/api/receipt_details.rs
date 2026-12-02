@@ -108,7 +108,7 @@ pub async fn full(
         .map_err(internal)?
         .ok_or((StatusCode::NOT_FOUND, "pending receipt not found".into()))?;
     let Some(photo_id) = row.photo_id.as_deref().filter(|s| !s.is_empty()) else {
-        return Err((StatusCode::NOT_FOUND, "full image unavailable".into()));
+        return file_inline(&state, id, row.primary_file_id).await;
     };
     match receipt::receipt_full_image(photo_id).await {
         Ok((bytes, content_type)) => Ok(image_response(content_type, bytes)),
@@ -126,6 +126,78 @@ fn image_response(content_type: String, bytes: Vec<u8>) -> axum::response::Respo
             (header::CACHE_CONTROL, "private, no-store".into()),
             (header::CONTENT_DISPOSITION, "inline".into()),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+pub async fn file(
+    State(state): State<Arc<AppState>>,
+    Path((id, file_id)): Path<(i64, i64)>,
+) -> Result<axum::response::Response, (StatusCode, String)> {
+    match crate::intake_consumer::read_receipt_file(&state.db, id, file_id).await {
+        Ok((bytes, content_type)) => Ok(document_response(content_type, bytes)),
+        Err(_) => Err((StatusCode::NOT_FOUND, "file unavailable".into())),
+    }
+}
+
+pub async fn not_a_receipt(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let intake = crate::intake_consumer::mark_not_a_receipt(&state.db, id)
+        .await
+        .map_err(internal)?;
+    let Some(intake_ref) = intake else {
+        return Err((StatusCode::NOT_FOUND, "pending receipt not found".into()));
+    };
+    Ok(Json(json!({
+        "voided": true,
+        "intake_ref": intake_ref,
+        "reason": crate::intake_consumer::NOT_A_RECEIPT,
+    })))
+}
+
+pub async fn email_health() -> Json<Value> {
+    Json(crate::intake_consumer::channel_health())
+}
+
+pub async fn email_poll(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let mut health = crate::intake_consumer::channel_health();
+    let result = crate::intake_consumer::poll_once(&state.db).await;
+    health["polled"] = json!(false);
+    health["result"] = json!(result);
+    Json(health)
+}
+
+async fn file_inline(
+    state: &AppState,
+    receipt_id: i64,
+    file_id: Option<i64>,
+) -> Result<axum::response::Response, (StatusCode, String)> {
+    let Some(file_id) = file_id else {
+        return Err((StatusCode::NOT_FOUND, "full image unavailable".into()));
+    };
+    match crate::intake_consumer::read_receipt_file(&state.db, receipt_id, file_id).await {
+        Ok((bytes, content_type)) => Ok(document_response(content_type, bytes)),
+        Err(_) => Err((StatusCode::NOT_FOUND, "full image unavailable".into())),
+    }
+}
+
+fn document_response(content_type: String, bytes: Vec<u8>) -> axum::response::Response {
+    let csp = if content_type.starts_with("text/html") {
+        "default-src 'none'; style-src 'unsafe-inline'; img-src 'none'; frame-ancestors 'self'"
+    } else {
+        "default-src 'none'; frame-ancestors 'self'"
+    };
+    (
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "private, no-store".into()),
+            (header::CONTENT_DISPOSITION, "inline".into()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
+            (header::CONTENT_SECURITY_POLICY, csp.into()),
         ],
         bytes,
     )

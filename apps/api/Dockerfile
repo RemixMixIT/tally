@@ -66,7 +66,9 @@ COPY --from=builder /app/static /app/static
 # Bundle the built SPA into the static-serve directory.
 COPY --from=web-build /web/dist /app/web
 
-RUN mkdir -p /app/data && chown -R tally:tally /app
+COPY apps/api/certs/remixmix-lan-ca.crt /usr/local/share/ca-certificates/remixmix-lan-ca.crt
+RUN update-ca-certificates
+RUN mkdir -p /app/data /app/data/receipt-files && chown -R tally:tally /app
 USER tally
 EXPOSE 3001
 HEALTHCHECK --interval=60s --timeout=5s --start-period=15s --retries=3 \

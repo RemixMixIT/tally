@@ -104,6 +104,37 @@ pub async fn start_scheduler(state: Arc<AppState>) -> Result<JobScheduler> {
         info!("immich receipt poller off (TALLY_IMMICH_RECEIPTS is not 1)");
     }
 
+    // Business Outlook intake ships off until B17 turns the flags on.
+    if crate::outlook_adapter::adapter_enabled() {
+        let adapter_cron =
+            std::env::var("TALLY_OUTLOOK_POLL_CRON").unwrap_or_else(|_| "0 */5 * * * *".to_string());
+        let adapter_job = Job::new_async(adapter_cron.as_str(), move |_uuid, _l| {
+            Box::pin(async move {
+                let report = crate::outlook_adapter::poll_once().await;
+                info!(skipped = report.skipped, reason = %report.reason, "outlook adapter poll");
+            })
+        })?;
+        sched.add(adapter_job).await?;
+        info!(cron = %adapter_cron, "outlook intake adapter enabled");
+    } else {
+        info!("outlook intake adapter off (TALLY_OUTLOOK_ADAPTER is not 1)");
+    }
+    if crate::intake_consumer::consumer_enabled() {
+        let state_clone = state.clone();
+        let intake_cron = crate::intake_consumer::poll_cron();
+        let intake_job = Job::new_async(intake_cron.as_str(), move |_uuid, _l| {
+            let state = state_clone.clone();
+            Box::pin(async move {
+                let result = crate::intake_consumer::poll_once(&state.db).await;
+                info!(result, "tally intake consumer poll");
+            })
+        })?;
+        sched.add(intake_job).await?;
+        info!(cron = %intake_cron, "tally intake consumer enabled");
+    } else {
+        info!("tally intake consumer off (TALLY_INTAKE_CONSUMER is not 1)");
+    }
+
     // Link a manual account expense when a later statement is already in Tally.
     // This does not insert a transaction and does not change the importers.
     let state_clone = state.clone();

@@ -40,6 +40,7 @@ function SettingsPage() {
         </p>
       </section>
 
+      <EmailReceiptsSection />
       <TwoFactorSection enrolled={!!me.data?.totp_enrolled} />
       <TelegramSection />
       <AiSettingsSection />
@@ -47,6 +48,45 @@ function SettingsPage() {
       <RulesSection />
       <McpConnectSection />
     </div>
+  );
+}
+
+function EmailReceiptsSection() {
+  const health = useQuery({
+    queryKey: ["email-receipts"],
+    queryFn: () =>
+      api.get<{
+        adapter_enabled: boolean;
+        consumer_enabled: boolean;
+        channel_ref: string;
+        folder: string;
+        adapter_cadence: string;
+        consumer_cadence: string;
+        active: boolean;
+        note: string;
+        result?: string;
+      }>("/api/email-receipts"),
+  });
+  const poll = useMutation({
+    mutationFn: () => api.post("/api/email-receipts/poll"),
+    onSuccess: () => health.refetch(),
+  });
+  const row = health.data;
+  return (
+    <section className="card p-6 space-y-3 fade-in-1">
+      <h2 className="text-lg font-semibold">Email receipts</h2>
+      <p className="text-sm text-mid">
+        Channel {row?.channel_ref ?? "CH-TALLY-1"} reads {row?.folder ?? "Inbox/Tally receipts"}.
+        The adapter runs {row?.adapter_cadence ?? "every 5 minutes"} and stays{" "}
+        {row?.adapter_enabled ? "on" : "off"}. The consumer runs{" "}
+        {row?.consumer_cadence ?? "every 2 minutes"} and stays {row?.consumer_enabled ? "on" : "off"}.
+        The channel is {row?.active ? "active" : "not active"}.
+      </p>
+      <p className="text-sm">{row?.note ?? "Mailbox sign-in is B17, not this page."}</p>
+      <button className="btn-secondary text-sm" type="button" disabled={poll.isPending} onClick={() => poll.mutate()}>
+        {poll.isPending ? "Checking" : "Poll now"}
+      </button>
+    </section>
   );
 }
 

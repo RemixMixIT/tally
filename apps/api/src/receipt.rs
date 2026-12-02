@@ -950,7 +950,7 @@ impl Db {
         Ok(())
     }
 
-    async fn list_open_debit_candidates(&self, amount_cents: i64) -> Result<Vec<MatchCandidate>> {
+    pub(crate) async fn list_open_debit_candidates(&self, amount_cents: i64) -> Result<Vec<MatchCandidate>> {
         let mut rows = self
             .conn
             .query(

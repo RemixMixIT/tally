@@ -222,6 +222,19 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(api::receipt_details::full),
         )
         .route(
+            "/pending-receipts/{id}/files/{file_id}",
+            get(api::receipt_details::file),
+        )
+        .route(
+            "/pending-receipts/{id}/not-a-receipt",
+            post(api::receipt_details::not_a_receipt),
+        )
+        .route("/email-receipts", get(api::receipt_details::email_health))
+        .route(
+            "/email-receipts/poll",
+            post(api::receipt_details::email_poll),
+        )
+        .route(
             "/claim-packs",
             get(api::claims::list_packs).post(api::claims::generate),
         )

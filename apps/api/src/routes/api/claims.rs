@@ -24,13 +24,14 @@ pub struct ListQuery {
 }
 
 pub fn receipt_json(r: &PendingReceipt) -> Value {
-    receipt_json_with(r, None, false)
+    receipt_json_with(r, None, false, &[])
 }
 
 pub fn receipt_json_with(
     r: &PendingReceipt,
     client_name: Option<&str>,
     on_final_pack: bool,
+    files: &[Value],
 ) -> Value {
     let needs_details = if r.source.as_deref() == Some("manual") {
         receipt::manual_expense_needs_details(
@@ -71,6 +72,13 @@ pub fn receipt_json_with(
         "client_name": client_name,
         "voided_at": r.voided_at,
         "void_reason": r.void_reason,
+        "intake_item_id": r.intake_item_id,
+        "intake_ref": r.intake_ref,
+        "email_subject": r.email_subject,
+        "email_from": r.email_from,
+        "email_received_at": r.email_received_at,
+        "primary_file_id": r.primary_file_id,
+        "files": files,
         "on_final_pack": on_final_pack,
         "needs_details": needs_details,
         "claim_flags": r.claim_flags,
@@ -85,6 +93,7 @@ pub async fn list(
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let rows = state.db.list_pending_receipts().await.map_err(internal)?;
+    let files = crate::intake_consumer::receipt_files(&state.db).await.map_err(internal)?;
     let names = state.db.claim_client_names().await.map_err(internal)?;
     let locked = state.db.final_pack_pending_ids().await.map_err(internal)?;
     let only_gaps = matches!(query.needs_details.as_deref(), Some("1") | Some("true"));
@@ -115,7 +124,12 @@ pub async fn list(
                 .client_id
                 .and_then(|id| names.get(&id))
                 .map(String::as_str);
-            receipt_json_with(r, client_name, locked.contains(&r.id))
+            let own: Vec<Value> = files
+                .iter()
+                .filter(|f| f.get("pending_receipt_id").and_then(|v| v.as_i64()) == Some(r.id))
+                .cloned()
+                .collect();
+            receipt_json_with(r, client_name, locked.contains(&r.id), &own)
         })
         .collect();
     Ok(Json(json!({ "pending_receipts": pending_receipts })))

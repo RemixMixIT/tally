@@ -421,6 +421,12 @@ pub struct PendingReceipt {
     pub client_id: Option<i64>,
     pub voided_at: Option<i64>,
     pub void_reason: Option<String>,
+    pub intake_item_id: Option<String>,
+    pub intake_ref: Option<String>,
+    pub email_subject: Option<String>,
+    pub email_from: Option<String>,
+    pub email_received_at: Option<i64>,
+    pub primary_file_id: Option<i64>,
     #[serde(default)]
     pub claim_flags: Vec<String>,
     pub created_at: i64,
@@ -454,6 +460,12 @@ impl FromLibsqlRow for PendingReceipt {
             client_id: col_opt!(c, row, "client_id"),
             voided_at: col_opt!(c, row, "voided_at"),
             void_reason: col_opt!(c, row, "void_reason"),
+            intake_item_id: col_opt!(c, row, "intake_item_id"),
+            intake_ref: col_opt!(c, row, "intake_ref"),
+            email_subject: col_opt!(c, row, "email_subject"),
+            email_from: col_opt!(c, row, "email_from"),
+            email_received_at: col_opt!(c, row, "email_received_at"),
+            primary_file_id: col_opt!(c, row, "primary_file_id"),
             claim_flags: {
                 let raw: Option<String> = col_opt!(c, row, "claim_flags");
                 crate::claims::parse_stored(raw.as_deref())

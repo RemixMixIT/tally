@@ -109,7 +109,7 @@ pub async fn void(
         .and_then(|cid| names.get(&cid))
         .map(String::as_str);
     Ok(Json(json!({
-        "manual_expense": receipt_json_with(&row, client_name, false),
+        "manual_expense": receipt_json_with(&row, client_name, false, &[]),
     })))
 }
 
@@ -166,7 +166,7 @@ async fn rows_json(
                 .client_id
                 .and_then(|id| names.get(&id))
                 .map(String::as_str);
-            receipt_json_with(row, client_name, locked.contains(&row.id))
+            receipt_json_with(row, client_name, locked.contains(&row.id), &[])
         })
         .collect())
 }
@@ -187,7 +187,7 @@ async fn saved_json(
         .and_then(|id| names.get(&id))
         .map(String::as_str);
     Ok(json!({
-        "manual_expense": receipt_json_with(&saved.row, client_name, locked),
+        "manual_expense": receipt_json_with(&saved.row, client_name, locked, &[]),
         "duplicates": saved.duplicates.iter().map(|dup| json!({
             "id": dup.id,
             "merchant": dup.merchant,

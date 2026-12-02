@@ -16,6 +16,16 @@ export const Route = createFileRoute("/receipts")({
 });
 
 type Filter = "needs" | "pending" | "all";
+type SourceFilter = "all" | "photo" | "email" | "manual";
+
+interface ReceiptFile {
+  id: number;
+  kind: string;
+  filename: string | null;
+  content_type: string | null;
+  size_bytes: number | null;
+  is_primary: boolean;
+}
 
 interface PendingReceipt {
   id: number;
@@ -32,6 +42,12 @@ interface PendingReceipt {
   ocr_text: string | null;
   needs_details: boolean;
   source: string | null;
+  intake_ref: string | null;
+  email_subject: string | null;
+  email_from: string | null;
+  email_received_at: number | null;
+  primary_file_id: number | null;
+  files: ReceiptFile[];
   currency: string | null;
   original_amount_cents: number | null;
   category_id: number | null;
@@ -91,9 +107,11 @@ function ReceiptsPage() {
       api.get<{ pending_receipts: PendingReceipt[] }>("/api/pending-receipts"),
   });
   const [filter, setFilter] = useState<Filter>("needs");
+  const [source, setSource] = useState<SourceFilter>("all");
   const rows = receipts.data?.pending_receipts ?? [];
   const needs = rows.filter((row) => row.needs_details).length;
   const shown = rows.filter((row) => {
+    if (source !== "all" && sourceKind(row.source) !== source) return false;
     if (filter === "needs") return row.needs_details;
     if (filter === "pending") return row.status !== "matched" || row.flagged_for_review;
     return true;
@@ -138,6 +156,12 @@ function ReceiptsPage() {
           label={`All (${rows.length})`}
         />
       </div>
+      <div className="flex flex-wrap gap-2 mb-4">
+        <FilterButton active={source === "all"} onClick={() => setSource("all")} label="All sources" />
+        <FilterButton active={source === "photo"} onClick={() => setSource("photo")} label="Photo" />
+        <FilterButton active={source === "email"} onClick={() => setSource("email")} label="Email" />
+        <FilterButton active={source === "manual"} onClick={() => setSource("manual")} label="Manual" />
+      </div>
 
       {receipts.isLoading && <p className="text-sm text-mid">Loading</p>}
       {receipts.isError && (
@@ -161,6 +185,32 @@ function ReceiptsPage() {
         )}
       </ul>
     </div>
+  );
+}
+
+function sourceKind(source: string | null): SourceFilter {
+  if (source === "email") return "email";
+  if (source === "manual") return "manual";
+  return "photo";
+}
+
+function sourceBadge(source: string | null): string {
+  if (source === "email") return "Email";
+  if (source === "manual") return "Manual";
+  return "Photo";
+}
+
+function receivedLabel(unix: number | null): string {
+  if (unix == null) return "";
+  const d = new Date(unix * 1000);
+  return d.toISOString().replace("T", " ").slice(0, 16) + " UTC";
+}
+
+function primaryFile(row: PendingReceipt): ReceiptFile | undefined {
+  return (
+    row.files?.find((file) => file.id === row.primary_file_id) ??
+    row.files?.find((file) => file.is_primary) ??
+    row.files?.find((file) => file.kind === "body_html" || file.kind === "attachment")
   );
 }
 
@@ -331,7 +381,7 @@ function ReceiptCard({ row }: { row: PendingReceipt }) {
   const [date, setDate] = useState(dateInput(row.extracted_date));
   const [supplier, setSupplier] = useState(row.extracted_supplier ?? "");
   const [payment, setPayment] = useState(row.payment_kind ?? "unknown");
-  const [scope, setScope] = useState(row.account_scope ?? "");
+  const [scope, setScope] = useState(row.account_scope ?? (row.source === "email" ? "business" : ""));
   const [note, setNote] = useState("");
   const [imageFailed, setImageFailed] = useState(false);
   const [viewerOpen, setViewerOpen] = useState(false);
@@ -351,6 +401,13 @@ function ReceiptCard({ row }: { row: PendingReceipt }) {
       qc.invalidateQueries({ queryKey: ["pending-receipts"] });
     },
   });
+  const dismiss = useMutation({
+    mutationFn: () => api.post(`/api/pending-receipts/${row.id}/not-a-receipt`),
+    onSuccess: () => {
+      setNote("Marked as not a receipt.");
+      qc.invalidateQueries({ queryKey: ["pending-receipts"] });
+    },
+  });
   const unlink = useMutation({
     mutationFn: () =>
       api.post<SaveResult>(`/api/pending-receipts/${row.id}/unlink`),
@@ -362,7 +419,11 @@ function ReceiptCard({ row }: { row: PendingReceipt }) {
     },
   });
 
-  const sourceLabel = row.detail_source === "manual" ? "Manual" : "OCR";
+  const sourceLabel = sourceBadge(row.source);
+  const primary = primaryFile(row);
+  const fileUrl = primary ? `/api/pending-receipts/${row.id}/files/${primary.id}` : images.full;
+  const kind = primary?.content_type ?? "";
+  const document = kind.includes("pdf") || kind.includes("html");
 
   return (
     <li className="card p-4">
@@ -374,12 +435,25 @@ function ReceiptCard({ row }: { row: PendingReceipt }) {
               : "w-full md:w-44 shrink-0"
           }
         >
-          {imageFailed ? (
-            <div className="w-full h-44 grid place-items-center rounded bg-soft text-xs text-mid">
-              No thumbnail
+          {viewerOpen && document ? (
+            <div className="rounded border border-thin bg-soft">
+              <div className="flex justify-end p-1">
+                <button type="button" className="btn-ghost px-2 py-1 text-xs" onClick={() => setViewerOpen(false)}>
+                  Close
+                </button>
+              </div>
+              <iframe title="Receipt file" src={fileUrl} className="h-[32rem] w-full bg-white" />
             </div>
+          ) : imageFailed || (row.source === "email" && !kind.startsWith("image/")) ? (
+            <button
+              type="button"
+              className="w-full h-44 grid place-items-center rounded bg-soft text-xs text-mid"
+              onClick={() => setViewerOpen(true)}
+            >
+              Open receipt
+            </button>
           ) : viewerOpen ? (
-            <ReceiptViewer src={images.full} onClose={() => setViewerOpen(false)} />
+            <ReceiptViewer src={kind.startsWith("image/") ? fileUrl : images.full} onClose={() => setViewerOpen(false)} />
           ) : (
             <button
               type="button"
@@ -412,13 +486,21 @@ function ReceiptCard({ row }: { row: PendingReceipt }) {
             <span className={row.flagged_for_review ? "pill-orange" : "pill-green"}>
               {row.status}
             </span>
-            {row.source === "manual" ? (
-              <span className="pill-grey">Manual</span>
-            ) : (
-              <span className="pill-grey">{sourceLabel}</span>
-            )}
+            <span className="pill-grey">{sourceLabel}</span>
             {row.needs_details && <span className="pill-warm">Needs details</span>}
           </div>
+          {row.source === "email" && (
+            <div className="sm:col-span-2 text-xs text-mid space-y-1">
+              <p>From {row.email_from || "unknown sender"}</p>
+              <p>Subject {row.email_subject || "No subject"}</p>
+              <p>Received {receivedLabel(row.email_received_at) || "unknown time"}</p>
+              <ul>
+                {(row.files ?? []).map((file) => (
+                  <li key={file.id}>{file.filename || file.kind}</li>
+                ))}
+              </ul>
+            </div>
+          )}
           <label className="text-xs text-mid">
             Amount (pounds)
             <input
@@ -484,6 +566,16 @@ function ReceiptCard({ row }: { row: PendingReceipt }) {
                 Unlink
               </button>
             )}
+            {row.source === "email" && (
+              <button
+                className="btn-ghost text-sm"
+                type="button"
+                disabled={dismiss.isPending}
+                onClick={() => dismiss.mutate()}
+              >
+                Not a receipt
+              </button>
+            )}
             {row.linked_transaction_id != null && (
               <span className="text-xs text-mid">
                 Linked to transaction #{row.linked_transaction_id}
@@ -496,6 +588,9 @@ function ReceiptCard({ row }: { row: PendingReceipt }) {
           )}
           {unlink.isError && (
             <p className="sm:col-span-2 text-xs text-orange">{errorText(unlink.error)}</p>
+          )}
+          {dismiss.isError && (
+            <p className="sm:col-span-2 text-xs text-orange">{errorText(dismiss.error)}</p>
           )}
           <details className="sm:col-span-2 text-xs text-mid">
             <summary>Original OCR text</summary>
