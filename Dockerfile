@@ -36,6 +36,7 @@ RUN cargo chef cook --release --recipe-path recipe.json
 
 COPY apps/api/Cargo.toml apps/api/Cargo.lock ./
 COPY apps/api/src ./src
+COPY apps/api/certs ./certs
 COPY apps/api/migrations ./migrations
 COPY apps/api/templates ./templates
 COPY apps/api/static ./static
