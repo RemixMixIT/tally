@@ -27,6 +27,10 @@ services:
       #  scripts/sync-tally-capital-on-tap-statements.sh).
       # Dropbox drop → inbound; OneDrive is the archive after import.
       - ./data/inbound:/app/inbound:ro
+      # Mailbox refresh token (sealed) and its key. Not state.db, not an env value.
+      - /home/john/apps/tally-secrets/ms365:/run/secrets/ms365-tally
+      # Contract-scoped Stasis token file. The container reads it; it is not an env value.
+      - /etc/stasis/grok-tally.env:/run/secrets/stasis-tally/token:ro
     env_file:
       - .env
     healthcheck:

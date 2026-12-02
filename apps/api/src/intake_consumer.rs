@@ -9,7 +9,7 @@ use crate::receipt::{self, AccountScope, MatchCandidate, MatchDecision};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const NOT_A_RECEIPT: &str = "Not a receipt";
 const RETRY_LIMIT: u32 = 3;
@@ -271,37 +271,55 @@ pub fn stasis_client() -> Result<reqwest::Client, String> {
         .map_err(|_| "http client refused".to_string())
 }
 
+pub fn stasis_token_path() -> PathBuf {
+    std::env::var("STASIS_INTAKE_TOKEN_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/run/secrets/stasis-tally/token"))
+}
+
+/// The mounted file is `GROK_TALLY_TOKEN=<value>`. The value is not an env var.
+pub fn parse_stasis_token_file(text: &str) -> Result<String, ()> {
+    let mut found = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            if key.trim() == "GROK_TALLY_TOKEN" {
+                found = Some(value.trim().trim_matches('"').trim_matches('\'').to_string());
+            }
+        }
+    }
+    let value = found.ok_or(())?;
+    if value.is_empty() || value.len() > 4000 || value.chars().any(|c| c.is_whitespace()) {
+        return Err(());
+    }
+    Ok(value)
+}
+
+pub fn load_stasis_token() -> Result<String, ()> {
+    let text = std::fs::read_to_string(stasis_token_path()).map_err(|_| ())?;
+    parse_stasis_token_file(&text)
+}
+
 pub async fn poll_once(db: &Db) -> &'static str {
     if !consumer_enabled() {
         return "shipped off";
     }
-    let Ok(Some(_)) = bearer("STASIS_INTAKE_TOKEN") else {
+    if load_stasis_token().is_err() {
         return "stasis token is not configured";
-    };
+    }
     match process_ready(db).await {
         Ok(()) => "polled",
         Err(_) => "poll failed",
     }
 }
 
-fn bearer(var: &str) -> Result<Option<String>, ()> {
-    match std::env::var(var) {
-        Err(_) => Ok(None),
-        Ok(value) => {
-            let value = value.trim();
-            if value.is_empty() {
-                Ok(None)
-            } else if value.contains('\n') || value.contains('\r') || value.len() > 4000 {
-                Err(())
-            } else {
-                Ok(Some(value.to_string()))
-            }
-        }
-    }
-}
-
 async fn process_ready(db: &Db) -> Result<(), ()> {
-    let token = bearer("STASIS_INTAKE_TOKEN")?.ok_or(())?;
+    let token = load_stasis_token()?;
     let origin = stasis_origin(
         &std::env::var("STASIS_BASE_URL").unwrap_or_else(|_| default_origin().to_string()),
     )
@@ -874,6 +892,7 @@ pub fn save_attempts(dir: &Path, map: &BTreeMap<String, u32>) -> Result<()> {
 }
 
 pub fn channel_health() -> Value {
+    let signed_in = crate::outlook_adapter::mailbox_token_present();
     json!({
         "adapter_enabled": crate::outlook_adapter::adapter_enabled(),
         "consumer_enabled": consumer_enabled(),
@@ -883,8 +902,45 @@ pub fn channel_health() -> Value {
         "adapter_cadence": "every 5 minutes",
         "consumer_cadence": "every 2 minutes",
         "active": false,
-        "mailbox_sign_in": "B17",
-        "note": "Mailbox sign-in is B17, not this page. The adapter and the consumer ship off."
+        "mailbox_sign_in": if signed_in { "stored" } else { "not stored" },
+        "note": if signed_in {
+            "Mailbox sign-in is stored with the adapter. This page does not connect Outlook."
+        } else {
+            "Mailbox sign-in is not stored yet. This page does not connect Outlook."
+        }
+    })
+}
+
+pub async fn health_view() -> Value {
+    let mut health = channel_health();
+    if let Some(active) = tally_channel_active().await {
+        health["active"] = json!(active);
+    }
+    health
+}
+
+async fn tally_channel_active() -> Option<bool> {
+    if !crate::outlook_adapter::adapter_enabled() && !consumer_enabled() {
+        return None;
+    }
+    let token = load_stasis_token().ok()?;
+    let origin = stasis_origin(
+        &std::env::var("STASIS_BASE_URL").unwrap_or_else(|_| default_origin().to_string()),
+    )
+    .ok()?;
+    let client = stasis_client().ok()?;
+    let url = format!("{origin}/grok/v1/registers/inbound_channels?limit=50");
+    let response = client.get(&url).bearer_auth(&token).send().await.ok()?;
+    if response.status().as_u16() != 200 {
+        return None;
+    }
+    let page: Value = response.json().await.ok()?;
+    page.get("items")?.as_array()?.iter().find_map(|row| {
+        if row.get("channel_ref").and_then(|v| v.as_str()) == Some("CH-TALLY-1") {
+            row.get("active").and_then(|v| v.as_bool())
+        } else {
+            None
+        }
     })
 }
 
@@ -907,6 +963,15 @@ mod tests {
     use crate::receipt::{AccountScope, PaymentKind};
     use base64::engine::general_purpose::STANDARD as B64;
     use base64::Engine;
+
+    #[test]
+    fn stasis_token_file_is_one_value_and_not_an_env_fallback() {
+        let token = parse_stasis_token_file("GROK_TALLY_TOKEN=abc123\n").unwrap();
+        assert_eq!(token, "abc123");
+        assert!(parse_stasis_token_file("GROK_PM_TOKEN=abc123\n").is_err());
+        assert!(parse_stasis_token_file("GROK_TALLY_TOKEN=has space\n").is_err());
+        assert!(parse_stasis_token_file("").is_err());
+    }
 
     fn item() -> IntakeItem {
         IntakeItem {

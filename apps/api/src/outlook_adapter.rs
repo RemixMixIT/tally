@@ -5,9 +5,17 @@
 use crate::eml::parse_eml;
 use crate::mail_safe::{sanitize_filename, sha256_hex, write_hashed, TEN_MIB};
 use async_trait::async_trait;
+use chacha20poly1305::aead::{Aead, KeyInit, OsRng};
+use chacha20poly1305::{AeadCore, ChaCha20Poly1305, Key, Nonce};
 use serde_json::Value;
-use std::path::Path;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+pub const MS365_TOKEN_FILE: &str = "/run/secrets/ms365-tally/token";
+pub const MS365_KEY_FILE: &str = "/run/secrets/ms365-tally/key";
+const MAIL_SCOPE: &str = "https://graph.microsoft.com/Mail.Read offline_access https://graph.microsoft.com/User.Read";
 
 pub const GRAPH_PREFER: &str = "IdType=\"ImmutableId\"";
 pub const PAGE_SIZE: u32 = 50;
@@ -409,6 +417,160 @@ fn path_segment(value: &str) -> String {
     out
 }
 
+pub fn token_path() -> PathBuf {
+    std::env::var("TALLY_MS365_TOKEN_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(MS365_TOKEN_FILE))
+}
+
+pub fn key_path() -> PathBuf {
+    std::env::var("TALLY_MS365_KEY_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(MS365_KEY_FILE))
+}
+
+pub fn mailbox_token_present() -> bool {
+    std::fs::metadata(token_path()).map(|m| m.len() > 16).unwrap_or(false)
+}
+
+fn identifier(var: &str) -> Result<String, String> {
+    let value = std::env::var(var).map_err(|_| format!("{var} is not set"))?;
+    let value = value.trim();
+    if value.is_empty()
+        || value.len() > 80
+        || value.chars().any(|c| c.is_whitespace() || c == '/' || c == '=')
+    {
+        return Err(format!("{var} is not set"));
+    }
+    Ok(value.to_string())
+}
+
+fn token_ok(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 8000 && !value.chars().any(|c| c.is_whitespace())
+}
+
+pub fn seal_refresh_token(key: &[u8], token: &str) -> Result<Vec<u8>, String> {
+    if !token_ok(token) {
+        return Err("mailbox sign-in is not stored".into());
+    }
+    let cipher = cipher(key)?;
+    let nonce = ChaCha20Poly1305::generate_nonce(&mut OsRng);
+    let ct = cipher
+        .encrypt(&nonce, token.as_bytes())
+        .map_err(|_| "mailbox sign-in is not stored".to_string())?;
+    let mut out = nonce.to_vec();
+    out.extend(ct);
+    Ok(out)
+}
+
+pub fn open_refresh_token(key: &[u8], blob: &[u8]) -> Result<String, String> {
+    if blob.len() < 13 {
+        return Err("mailbox sign-in is not stored".into());
+    }
+    let cipher = cipher(key)?;
+    let nonce = Nonce::from_slice(&blob[..12]);
+    let pt = cipher
+        .decrypt(nonce, &blob[12..])
+        .map_err(|_| "mailbox sign-in is not stored".to_string())?;
+    let text = String::from_utf8(pt).map_err(|_| "mailbox sign-in is not stored".to_string())?;
+    if !token_ok(&text) {
+        return Err("mailbox sign-in is not stored".into());
+    }
+    Ok(text)
+}
+
+fn cipher(key: &[u8]) -> Result<ChaCha20Poly1305, String> {
+    if key.len() != 32 {
+        return Err("mailbox sign-in is not stored".into());
+    }
+    Ok(ChaCha20Poly1305::new(Key::from_slice(key)))
+}
+
+pub fn write_secret(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path.parent().ok_or_else(|| "mailbox sign-in is not stored".to_string())?;
+    let mut tmp = parent.to_path_buf();
+    tmp.push(".token.tmp");
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|_| "mailbox sign-in is not stored".to_string())?;
+        file.write_all(bytes).map_err(|_| "mailbox sign-in is not stored".to_string())?;
+    }
+    std::fs::rename(&tmp, path).map_err(|_| "mailbox sign-in is not stored".to_string())?;
+    Ok(())
+}
+
+pub fn refresh_body(client_id: &str, refresh_token: &str) -> String {
+    serde_urlencoded::to_string([
+        ("client_id", client_id),
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh_token),
+        ("scope", MAIL_SCOPE),
+    ])
+    .unwrap_or_default()
+}
+
+pub fn parse_refresh_response(body: &str) -> Result<(String, Option<String>), String> {
+    let value: Value = serde_json::from_str(body).map_err(|_| "mailbox token refresh failed".to_string())?;
+    if value.get("error").is_some() {
+        return Err("mailbox token refresh failed".into());
+    }
+    let access = value.get("access_token").and_then(|v| v.as_str()).unwrap_or("");
+    if !token_ok(access) {
+        return Err("mailbox token refresh failed".into());
+    }
+    let refresh = value
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .filter(|s| token_ok(s))
+        .map(|s| s.to_string());
+    Ok((access.to_string(), refresh))
+}
+
+fn read_key(path: &Path) -> Result<Vec<u8>, String> {
+    let bytes = std::fs::read(path).map_err(|_| "mailbox sign-in is not stored".to_string())?;
+    if bytes.len() != 32 {
+        return Err("mailbox sign-in is not stored".into());
+    }
+    Ok(bytes)
+}
+
+async fn mailbox_access_token(client: &reqwest::Client) -> Result<String, String> {
+    let tenant = identifier("TALLY_AZURE_TENANT_ID")?;
+    let client_id = identifier("TALLY_AZURE_CLIENT_ID")?;
+    let key = read_key(&key_path())?;
+    let path = token_path();
+    let blob = std::fs::read(&path).map_err(|_| "mailbox sign-in is not stored".to_string())?;
+    let refresh = open_refresh_token(&key, &blob)?;
+    let body = refresh_body(&client_id, &refresh);
+    if body.contains("client_secret") {
+        return Err("mailbox token refresh failed".into());
+    }
+    let response = client
+        .post(format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(body)
+        .send()
+        .await
+        .map_err(|_| "mailbox token refresh failed".to_string())?;
+    let text = response.text().await.map_err(|_| "mailbox token refresh failed".to_string())?;
+    let (access, rotated) = parse_refresh_response(&text)?;
+    if let Some(next) = rotated {
+        if next != refresh {
+            write_secret(&path, &seal_refresh_token(&key, &next)?)?;
+        }
+    }
+    Ok(access)
+}
+
 pub async fn poll_once() -> AdapterReport {
     if !adapter_enabled() {
         return AdapterReport {
@@ -428,12 +590,12 @@ pub async fn poll_once() -> AdapterReport {
 }
 
 async fn live_poll() -> Result<AdapterReport, String> {
-    let graph_token = secret_env("MS365_GRAPH_TOKEN").ok_or_else(|| "mailbox sign-in is B17".to_string())?;
-    let stasis_token = secret_env("STASIS_INTAKE_TOKEN").ok_or_else(|| "stasis token is not configured".to_string())?;
+    let client = crate::intake_consumer::stasis_client()?;
+    let graph_token = mailbox_access_token(&client).await?;
+    let stasis_token = crate::intake_consumer::load_stasis_token().map_err(|_| "stasis token is not configured".to_string())?;
     let origin = crate::intake_consumer::stasis_origin(
         &std::env::var("STASIS_BASE_URL").unwrap_or_else(|_| crate::intake_consumer::default_origin().to_string()),
     )?;
-    let client = crate::intake_consumer::stasis_client()?;
     let url = format!("{origin}/grok/v1/registers/inbound_channels?limit=50");
     let response = client
         .get(&url)
@@ -471,15 +633,6 @@ async fn live_poll() -> Result<AdapterReport, String> {
         reason: String::new(),
         submitted,
     })
-}
-
-fn secret_env(var: &str) -> Option<String> {
-    let value = std::env::var(var).ok()?;
-    let value = value.trim();
-    if value.is_empty() || value.contains('\n') || value.contains('\r') || value.len() > 8000 {
-        return None;
-    }
-    Some(value.to_string())
 }
 
 struct HttpGraph {
@@ -794,5 +947,27 @@ MIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nCafe North\r\nTotal 12.40\r
         let err = run_adapter(&row, &mut graph, &mut sink, &dir).await.unwrap_err();
         assert_eq!(err, "CEN channel refused");
         assert!(graph.calls.is_empty());
+    }
+
+    #[test]
+    fn refresh_token_is_sealed_and_the_form_has_no_client_secret() {
+        let key = [7u8; 32];
+        let sealed = seal_refresh_token(&key, "refresh-token-test").unwrap();
+        assert_eq!(open_refresh_token(&key, &sealed).unwrap(), "refresh-token-test");
+        let mut tampered = sealed.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert!(open_refresh_token(&key, &tampered).is_err());
+        assert!(seal_refresh_token(&key, "has a space").is_err());
+        let body = refresh_body("client-id", "refresh-token-test");
+        assert!(!body.contains("client_secret"));
+        assert!(body.contains("grant_type=refresh_token"));
+        let (access, next) = parse_refresh_response(
+            r#"{"access_token":"access-token","refresh_token":"refresh-next","token_type":"Bearer"}"#,
+        )
+        .unwrap();
+        assert_eq!(access, "access-token");
+        assert_eq!(next.as_deref(), Some("refresh-next"));
+        assert!(parse_refresh_response(r#"{"error":"invalid_grant","access_token":"nope"}"#).is_err());
     }
 }

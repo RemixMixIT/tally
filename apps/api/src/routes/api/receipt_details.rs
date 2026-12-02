@@ -160,11 +160,11 @@ pub async fn not_a_receipt(
 }
 
 pub async fn email_health() -> Json<Value> {
-    Json(crate::intake_consumer::channel_health())
+    Json(crate::intake_consumer::health_view().await)
 }
 
 pub async fn email_poll(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let mut health = crate::intake_consumer::channel_health();
+    let mut health = crate::intake_consumer::health_view().await;
     let result = crate::intake_consumer::poll_once(&state.db).await;
     health["polled"] = json!(false);
     health["result"] = json!(result);
