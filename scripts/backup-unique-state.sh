@@ -52,6 +52,13 @@ if docker ps --format '{{.Names}}' | grep -qx tally; then
   docker compose -f "$COMPOSE_DIR/docker-compose.yml" stop tally
 fi
 
+# receipt-files lives on this volume. Create it if a restore omitted it, and
+# keep it owned by the tally user (uid 1000) so the app can store evidence.
+docker run --rm \
+  -v "${VOLUME}:/data" \
+  alpine:3.20 \
+  sh -c 'mkdir -p /data/receipt-files && chown 1000:1000 /data/receipt-files'
+
 docker run --rm \
   -v "${VOLUME}:/data:ro" \
   -v "${STAGING}:/out" \
