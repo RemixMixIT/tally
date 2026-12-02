@@ -2,6 +2,7 @@ import { createFileRoute, Link } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Flag } from "lucide-react";
 import { ClaimFlagToggles } from "@/components/ClaimFlagToggles";
+import { AddManualExpense } from "@/components/ManualExpenseForm";
 import { api } from "@/lib/api";
 import { formatDate, formatMoney } from "@/lib/format";
 
@@ -11,10 +12,12 @@ export const Route = createFileRoute("/claims")({
 
 interface PendingReceipt {
   id: number;
-  photo_id: string;
+  photo_id: string | null;
+  extracted_supplier: string | null;
   extracted_amount: number | null;
   extracted_date: number | null;
   status: string;
+  source: string | null;
   linked_transaction_id: number | null;
   claim_flags: string[];
   dual: boolean;
@@ -56,6 +59,8 @@ function ClaimsPage() {
         </p>
       </header>
 
+      <AddManualExpense className="mb-4" />
+
       {receipts.isLoading && <p className="text-sm text-mid">Loading</p>}
       {receipts.isError && (
         <p className="text-sm text-orange">Could not load pending receipts.</p>
@@ -71,8 +76,11 @@ function ClaimsPage() {
           <li key={row.id} className="card p-4">
             <div className="flex flex-wrap items-baseline justify-between gap-2 mb-3">
               <div>
-                <p className="font-semibold">Receipt #{row.id}</p>
-                <p className="text-xs text-mid mono">{row.photo_id}</p>
+                <p className="font-semibold">
+                  {row.extracted_supplier || `Receipt #${row.id}`}
+                  {row.source === "manual" && <span className="pill-grey ml-2">Manual</span>}
+                </p>
+                {row.photo_id && <p className="text-xs text-mid mono">{row.photo_id}</p>}
               </div>
               <p className="text-sm">
                 <span className="pill-green">{row.status}</span>

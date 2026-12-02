@@ -1572,7 +1572,10 @@ impl Db {
     pub async fn list_pending_receipts(&self) -> Result<Vec<PendingReceipt>> {
         let rows = self
             .conn
-            .query("SELECT * FROM pending_receipt ORDER BY id", ())
+            .query(
+                "SELECT * FROM pending_receipt WHERE voided_at IS NULL ORDER BY id",
+                (),
+            )
             .await?;
         map_rows(rows).await
     }

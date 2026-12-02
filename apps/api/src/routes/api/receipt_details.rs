@@ -83,7 +83,10 @@ pub async fn image(
         .await
         .map_err(internal)?
         .ok_or((StatusCode::NOT_FOUND, "pending receipt not found".into()))?;
-    match receipt::receipt_thumbnail(&row.photo_id).await {
+    let Some(photo_id) = row.photo_id.as_deref().filter(|s| !s.is_empty()) else {
+        return Err((StatusCode::NOT_FOUND, "thumbnail unavailable".into()));
+    };
+    match receipt::receipt_thumbnail(photo_id).await {
         Ok((bytes, content_type)) => Ok(image_response(content_type, bytes)),
         Err(e) => {
             tracing::warn!(receipt_id = id, "receipt thumbnail unavailable: {e:#}");
@@ -104,7 +107,10 @@ pub async fn full(
         .await
         .map_err(internal)?
         .ok_or((StatusCode::NOT_FOUND, "pending receipt not found".into()))?;
-    match receipt::receipt_full_image(&row.photo_id).await {
+    let Some(photo_id) = row.photo_id.as_deref().filter(|s| !s.is_empty()) else {
+        return Err((StatusCode::NOT_FOUND, "full image unavailable".into()));
+    };
+    match receipt::receipt_full_image(photo_id).await {
         Ok((bytes, content_type)) => Ok(image_response(content_type, bytes)),
         Err(e) => {
             tracing::warn!(receipt_id = id, "receipt full image unavailable: {e:#}");

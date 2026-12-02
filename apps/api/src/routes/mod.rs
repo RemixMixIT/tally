@@ -226,6 +226,18 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(api::claims::list_packs).post(api::claims::generate),
         )
         .route("/claim-packs/{id}", get(api::claims::show_pack))
+        .route(
+            "/manual-expenses",
+            get(api::manual_expenses::list).post(api::manual_expenses::create),
+        )
+        .route(
+            "/manual-expenses/{id}",
+            put(api::manual_expenses::update),
+        )
+        .route(
+            "/manual-expenses/{id}/void",
+            post(api::manual_expenses::void),
+        )
         .route("/expenditure", get(api::expenditure::summary))
         .route("/net-worth", get(api::finance::net_worth))
         .route("/net-worth/history", get(api::finance::net_worth_history))

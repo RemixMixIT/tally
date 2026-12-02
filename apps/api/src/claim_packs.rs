@@ -22,6 +22,7 @@ pub struct ClaimSource {
     pub category: String,
     pub receipt_link: String,
     pub flags: Vec<String>,
+    pub linked_transaction_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -91,6 +92,8 @@ pub fn date_ymd(ts: i64) -> String {
         .unwrap_or_default()
 }
 
+pub const MANUAL_RECEIPT_LABEL: &str = "No receipt (manual entry)";
+
 /// Photo id as a receipt link. An existing http(s) link is kept.
 pub fn receipt_link(photo_id: Option<&str>) -> String {
     match photo_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -98,6 +101,26 @@ pub fn receipt_link(photo_id: Option<&str>) -> String {
         Some(id) if id.starts_with("http://") || id.starts_with("https://") => id.to_string(),
         Some(id) => format!("immich:{id}"),
     }
+}
+
+/// Immich link, then a Tally receipt-file link, then the manual label.
+/// A transaction with no photo stays an empty link.
+pub fn pack_receipt_link(
+    photo_id: Option<&str>,
+    receipt_file_id: Option<i64>,
+    manual: bool,
+) -> String {
+    let immich = receipt_link(photo_id);
+    if !immich.is_empty() {
+        return immich;
+    }
+    if let Some(id) = receipt_file_id {
+        return format!("/api/receipt-files/{id}");
+    }
+    if manual {
+        return MANUAL_RECEIPT_LABEL.to_string();
+    }
+    String::new()
 }
 
 fn line_from(source: &ClaimSource) -> PackLine {
@@ -266,6 +289,7 @@ pub async fn load_sources(db: &Db) -> Result<Vec<ClaimSource>> {
             category: row.get(4)?,
             receipt_link: receipt_link(row.get::<Option<String>>(5)?.as_deref()),
             flags,
+            linked_transaction_id: None,
         });
     }
 
@@ -275,13 +299,21 @@ pub async fn load_sources(db: &Db) -> Result<Vec<ClaimSource>> {
         } else {
             "''"
         };
+    let void_sql = if column_exists(db.conn.as_ref(), "pending_receipt", "voided_at").await? {
+        "AND p.voided_at IS NULL"
+    } else {
+        ""
+    };
     let sql = format!(
-        "SELECT id, COALESCE(extracted_amount, 0), extracted_date, {supplier_sql},
-                photo_id, claim_flags
-         FROM pending_receipt
-         WHERE claim_flags IS NOT NULL
-           AND trim(claim_flags) NOT IN ('', '[]')
-         ORDER BY id"
+        "SELECT p.id, COALESCE(p.extracted_amount, 0), p.extracted_date, {supplier_sql},
+                p.photo_id, p.claim_flags, COALESCE(c.name, ''), p.primary_file_id, p.source,
+                p.linked_transaction_id
+         FROM pending_receipt p
+         LEFT JOIN categories c ON c.id = p.category_id
+         WHERE p.claim_flags IS NOT NULL
+           AND trim(p.claim_flags) NOT IN ('', '[]')
+           {void_sql}
+         ORDER BY p.id"
     );
     let mut rows = db.conn.query(&sql, ()).await?;
     while let Some(row) = rows.next().await? {
@@ -289,17 +321,37 @@ pub async fn load_sources(db: &Db) -> Result<Vec<ClaimSource>> {
         if !flags.iter().any(|flag| flag == REMIXMIX || flag == CLIENT) {
             continue;
         }
+        let photo: Option<String> = row.get(4)?;
+        let file_id: Option<i64> = row.get(7)?;
+        let source: Option<String> = row.get(8)?;
+        let linked_transaction_id: Option<i64> = row.get(9)?;
         sources.push(ClaimSource {
             kind: "pending_receipt".into(),
             id: row.get(0)?,
             amount_cents: row.get(1)?,
             timestamp: row.get(2)?,
             supplier: row.get(3)?,
-            category: String::new(),
-            receipt_link: receipt_link(Some(&row.get::<String>(4)?)),
+            category: row.get(6)?,
+            receipt_link: pack_receipt_link(
+                photo.as_deref(),
+                file_id,
+                source.as_deref() == Some("manual"),
+            ),
             flags,
+            linked_transaction_id,
         });
     }
+    let linked_txns: std::collections::HashSet<i64> = sources
+        .iter()
+        .filter(|source| source.kind == "transaction")
+        .map(|source| source.id)
+        .collect();
+    sources.retain(|source| {
+        !matches!(
+            source.linked_transaction_id,
+            Some(id) if source.kind == "pending_receipt" && linked_txns.contains(&id)
+        )
+    });
     Ok(sources)
 }
 
@@ -414,6 +466,26 @@ pub async fn generate(db: &Db, created_at: i64) -> Result<PackSet> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pack_line_falls_back_from_immich_to_file_to_manual_label() {
+        assert_eq!(pack_receipt_link(Some("abc"), None, false), "immich:abc");
+        assert_eq!(
+            pack_receipt_link(Some("https://immich.example/a"), Some(4), true),
+            "https://immich.example/a"
+        );
+        assert_eq!(
+            pack_receipt_link(None, Some(4), true),
+            "/api/receipt-files/4"
+        );
+        assert_eq!(
+            pack_receipt_link(None, None, true),
+            "No receipt (manual entry)"
+        );
+        assert!(!pack_receipt_link(None, None, true).starts_with("immich:"));
+        assert_eq!(pack_receipt_link(Some("  "), None, true), MANUAL_RECEIPT_LABEL);
+        assert_eq!(pack_receipt_link(None, None, false), "");
+    }
     use crate::crypto::Crypto;
     use base64::engine::general_purpose::STANDARD as B64STD;
     use base64::Engine;

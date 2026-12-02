@@ -2,6 +2,7 @@ import { createFileRoute, Link } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { Receipt } from "lucide-react";
+import { AddManualExpense, ManualExpenseCard } from "@/components/ManualExpenseForm";
 import { api } from "@/lib/api";
 import {
   nextRotation,
@@ -30,6 +31,14 @@ interface PendingReceipt {
   detail_source: string | null;
   ocr_text: string | null;
   needs_details: boolean;
+  source: string | null;
+  currency: string | null;
+  original_amount_cents: number | null;
+  category_id: number | null;
+  client_name: string | null;
+  notes: string | null;
+  claim_flags: string[];
+  on_final_pack: boolean;
   updated_at: number;
 }
 
@@ -110,6 +119,8 @@ function ReceiptsPage() {
         </p>
       </header>
 
+      <AddManualExpense className="mb-4" />
+
       <div className="flex flex-wrap gap-2 mb-4">
         <FilterButton
           active={filter === "needs"}
@@ -141,9 +152,13 @@ function ReceiptsPage() {
       )}
 
       <ul className="space-y-4">
-        {shown.map((row) => (
-          <ReceiptCard key={`${row.id}-${row.updated_at}`} row={row} />
-        ))}
+        {shown.map((row) =>
+          row.source === "manual" ? (
+            <ManualExpenseCard key={`${row.id}-${row.updated_at}`} row={row} />
+          ) : (
+            <ReceiptCard key={`${row.id}-${row.updated_at}`} row={row} />
+          ),
+        )}
       </ul>
     </div>
   );
@@ -397,7 +412,11 @@ function ReceiptCard({ row }: { row: PendingReceipt }) {
             <span className={row.flagged_for_review ? "pill-orange" : "pill-green"}>
               {row.status}
             </span>
-            <span className="pill-grey">{sourceLabel}</span>
+            {row.source === "manual" ? (
+              <span className="pill-grey">Manual</span>
+            ) : (
+              <span className="pill-grey">{sourceLabel}</span>
+            )}
             {row.needs_details && <span className="pill-warm">Needs details</span>}
           </div>
           <label className="text-xs text-mid">

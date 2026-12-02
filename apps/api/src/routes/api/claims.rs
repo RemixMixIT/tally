@@ -24,6 +24,31 @@ pub struct ListQuery {
 }
 
 pub fn receipt_json(r: &PendingReceipt) -> Value {
+    receipt_json_with(r, None, false)
+}
+
+pub fn receipt_json_with(
+    r: &PendingReceipt,
+    client_name: Option<&str>,
+    on_final_pack: bool,
+) -> Value {
+    let needs_details = if r.source.as_deref() == Some("manual") {
+        receipt::manual_expense_needs_details(
+            r.extracted_amount,
+            r.extracted_date,
+            r.extracted_supplier.as_deref(),
+            r.payment_kind.as_deref(),
+            r.account_scope.as_deref(),
+        )
+    } else {
+        receipt::needs_details(
+            r.extracted_amount,
+            r.extracted_date,
+            r.extracted_supplier.as_deref(),
+            r.payment_kind.as_deref(),
+            r.account_scope.as_deref(),
+        )
+    };
     json!({
         "id": r.id,
         "photo_id": r.photo_id,
@@ -35,15 +60,19 @@ pub fn receipt_json(r: &PendingReceipt) -> Value {
         "flagged_for_review": r.flagged_for_review,
         "account_scope": r.account_scope,
         "payment_kind": r.payment_kind,
+        "source": r.source,
         "detail_source": r.detail_source,
         "ocr_text": r.ocr_text,
-        "needs_details": receipt::needs_details(
-            r.extracted_amount,
-            r.extracted_date,
-            r.extracted_supplier.as_deref(),
-            r.payment_kind.as_deref(),
-            r.account_scope.as_deref(),
-        ),
+        "notes": r.notes,
+        "currency": r.currency,
+        "original_amount_cents": r.original_amount_cents,
+        "category_id": r.category_id,
+        "client_id": r.client_id,
+        "client_name": client_name,
+        "voided_at": r.voided_at,
+        "void_reason": r.void_reason,
+        "on_final_pack": on_final_pack,
+        "needs_details": needs_details,
         "claim_flags": r.claim_flags,
         "dual": is_dual(&r.claim_flags),
         "created_at": r.created_at,
@@ -56,20 +85,38 @@ pub async fn list(
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let rows = state.db.list_pending_receipts().await.map_err(internal)?;
+    let names = state.db.claim_client_names().await.map_err(internal)?;
+    let locked = state.db.final_pack_pending_ids().await.map_err(internal)?;
     let only_gaps = matches!(query.needs_details.as_deref(), Some("1") | Some("true"));
     let pending_receipts: Vec<Value> = rows
         .iter()
         .filter(|r| {
-            !only_gaps
-                || receipt::needs_details(
+            let needs = if r.source.as_deref() == Some("manual") {
+                receipt::manual_expense_needs_details(
                     r.extracted_amount,
                     r.extracted_date,
                     r.extracted_supplier.as_deref(),
                     r.payment_kind.as_deref(),
                     r.account_scope.as_deref(),
                 )
+            } else {
+                receipt::needs_details(
+                    r.extracted_amount,
+                    r.extracted_date,
+                    r.extracted_supplier.as_deref(),
+                    r.payment_kind.as_deref(),
+                    r.account_scope.as_deref(),
+                )
+            };
+            !only_gaps || needs
         })
-        .map(receipt_json)
+        .map(|r| {
+            let client_name = r
+                .client_id
+                .and_then(|id| names.get(&id))
+                .map(String::as_str);
+            receipt_json_with(r, client_name, locked.contains(&r.id))
+        })
         .collect();
     Ok(Json(json!({ "pending_receipts": pending_receipts })))
 }
@@ -84,6 +131,15 @@ pub async fn patch(
     Path(id): Path<i64>,
     Json(body): Json<PatchBody>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    let existing = state
+        .db
+        .get_pending_receipt(id)
+        .await
+        .map_err(internal)?
+        .ok_or((StatusCode::NOT_FOUND, "pending receipt not found".into()))?;
+    if existing.voided_at.is_some() {
+        return Err((StatusCode::NOT_FOUND, "pending receipt not found".into()));
+    }
     let stored = claims::normalize_claim_flags(&body.claim_flags)
         .map_err(|m| (StatusCode::BAD_REQUEST, m))?;
     let updated = state

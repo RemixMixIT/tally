@@ -81,6 +81,45 @@ pub enum MatchDecision {
     Pending { status: &'static str },
 }
 
+/// Fields for one no-receipt manual expense. Amount is the GBP figure John enters.
+#[derive(Debug, Clone)]
+pub struct ManualExpenseInput {
+    pub date_utc: i64,
+    pub merchant: String,
+    pub amount_cents: i64,
+    pub currency: String,
+    pub original_amount_cents: Option<i64>,
+    pub payment: PaymentKind,
+    pub scope: AccountScope,
+    pub category_id: Option<i64>,
+    pub claim_flags: Option<String>,
+    pub set_claim_flags: bool,
+    pub client_name: Option<String>,
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManualExpenseDuplicate {
+    pub id: i64,
+    pub merchant: Option<String>,
+    pub date_utc: Option<i64>,
+    pub amount_cents: Option<i64>,
+    pub source: Option<String>,
+}
+
+pub struct ManualExpenseSaved {
+    pub row: crate::models::PendingReceipt,
+    pub duplicates: Vec<ManualExpenseDuplicate>,
+}
+
+#[derive(Debug)]
+pub enum ManualWriteError {
+    NotFound,
+    FinalPack,
+    Invalid(String),
+    Db(anyhow::Error),
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PollReport {
     pub ingested: usize,
@@ -149,6 +188,25 @@ pub fn days_apart(txn_ts: i64, receipt_midnight_utc: i64) -> i64 {
     let txn_day = txn_ts.div_euclid(86_400);
     let receipt_day = receipt_midnight_utc.div_euclid(86_400);
     (txn_day - receipt_day).abs()
+}
+
+/// Payment-kind rule for a no-receipt manual expense.
+/// `cash` and `unknown` are never linked. `account` uses the normal matcher
+/// (exact amount, ±3 days) and stays pending when nothing matches.
+/// `card` is not a stored kind: the parser already turns it into `account`.
+pub fn decide_manual_payment(
+    payment: PaymentKind,
+    parsed: &ParsedReceipt,
+    scope: AccountScope,
+    candidates: &[MatchCandidate],
+) -> MatchDecision {
+    match payment {
+        PaymentKind::Cash => MatchDecision::Pending { status: "cash" },
+        PaymentKind::Unknown => MatchDecision::Pending {
+            status: "unmatched",
+        },
+        PaymentKind::Account => decide(parsed, scope, candidates),
+    }
 }
 
 /// Exact amount, transaction date within ±3 calendar days, then account scope.
@@ -355,6 +413,27 @@ pub fn needs_details(
     !matches!(scope, Some("business") | Some("personal"))
 }
 
+/// A manual expense with date, merchant, amount, a stored payment kind, and
+/// an account scope is complete. `unknown` is an explicit kind here, not a gap.
+pub fn manual_expense_needs_details(
+    amount: Option<i64>,
+    date: Option<i64>,
+    supplier: Option<&str>,
+    payment: Option<&str>,
+    scope: Option<&str>,
+) -> bool {
+    if amount.is_none() || date.is_none() {
+        return true;
+    }
+    if supplier.map(str::trim).filter(|s| !s.is_empty()).is_none() {
+        return true;
+    }
+    if !matches!(payment, Some("cash") | Some("account") | Some("unknown")) {
+        return true;
+    }
+    !matches!(scope, Some("business") | Some("personal"))
+}
+
 /// Pounds, optional £, optional comma decimal. Empty is "not entered".
 pub fn parse_manual_amount(raw: &str) -> Result<Option<i64>, String> {
     let t = raw.trim().trim_start_matches(['£', ' ']).trim();
@@ -432,6 +511,25 @@ pub fn parse_account_scope(raw: &str) -> Result<AccountScope, String> {
         "personal" => Ok(AccountScope::Personal),
         _ => Err("account scope must be business or personal".into()),
     }
+}
+
+pub fn parse_currency(raw: &str) -> Result<String, String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok("GBP".into());
+    }
+    if t.len() != 3 || !t.chars().all(|c| c.is_ascii_alphabetic()) {
+        return Err("currency must be a 3-letter code".into());
+    }
+    Ok(t.to_ascii_uppercase())
+}
+
+pub fn require_amount(raw: &str) -> Result<i64, String> {
+    parse_manual_amount(raw)?.ok_or_else(|| "amount is required".into())
+}
+
+pub fn require_date(raw: &str) -> Result<i64, String> {
+    parse_manual_date(raw)?.ok_or_else(|| "date is required".into())
 }
 
 /// Body for `POST /api/search/metadata`. Tag ids only; no `updatedAfter`.
@@ -862,7 +960,12 @@ impl Db {
                  JOIN accounts a ON a.id = t.account_id
                  WHERE t.is_credit = 0
                    AND t.amount_cents = ?1
-                   AND t.receipt_photo_id IS NULL",
+                   AND t.receipt_photo_id IS NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM pending_receipt p
+                       WHERE p.linked_transaction_id = t.id
+                         AND p.voided_at IS NULL
+                   )",
                 libsql::params![amount_cents],
             )
             .await?;
@@ -947,8 +1050,9 @@ impl Db {
             return Ok(None);
         };
         if let Some(linked) = existing.linked_transaction_id {
-            self.detach_receipt_photo(linked, &existing.photo_id)
-                .await?;
+            if let Some(photo) = photo_ref(existing.photo_id.as_deref()) {
+                self.detach_receipt_photo(linked, photo).await?;
+            }
         }
         let supplier = details
             .supplier
@@ -977,9 +1081,11 @@ impl Db {
         };
         let (status, linked) = match decision {
             MatchDecision::Matched { transaction_id } => {
-                let attached = self
-                    .attach_receipt_photo(transaction_id, &existing.photo_id)
-                    .await?;
+                let attached = if let Some(photo) = photo_ref(existing.photo_id.as_deref()) {
+                    self.attach_receipt_photo(transaction_id, photo).await?
+                } else {
+                    self.claim_open_transaction(transaction_id).await?
+                };
                 if attached {
                     ("matched", Some(transaction_id))
                 } else {
@@ -1031,8 +1137,9 @@ impl Db {
             return Ok(None);
         };
         if let Some(linked) = existing.linked_transaction_id {
-            self.detach_receipt_photo(linked, &existing.photo_id)
-                .await?;
+            if let Some(photo) = photo_ref(existing.photo_id.as_deref()) {
+                self.detach_receipt_photo(linked, photo).await?;
+            }
         }
         let status = if existing.payment_kind.as_deref() == Some("cash") {
             "cash"
@@ -1049,6 +1156,499 @@ impl Db {
             .await?;
         self.get_pending_receipt(id).await
     }
+
+    /// True when this debit is still free to link. Does not write a photo id.
+    async fn claim_open_transaction(&self, transaction_id: i64) -> Result<bool> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT 1 FROM transactions t
+                 WHERE t.id = ?1
+                   AND t.is_credit = 0
+                   AND t.receipt_photo_id IS NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM pending_receipt p
+                       WHERE p.linked_transaction_id = t.id
+                         AND p.voided_at IS NULL
+                   )",
+                libsql::params![transaction_id],
+            )
+            .await?;
+        Ok(rows.next().await?.is_some())
+    }
+
+    pub async fn list_manual_expenses(
+        &self,
+        from: Option<i64>,
+        to: Option<i64>,
+    ) -> Result<Vec<crate::models::PendingReceipt>> {
+        let rows = self
+            .conn
+            .query(
+                "SELECT * FROM pending_receipt
+                 WHERE source = 'manual'
+                   AND voided_at IS NULL
+                   AND (?1 IS NULL OR extracted_date >= ?1)
+                   AND (?2 IS NULL OR extracted_date <= ?2)
+                 ORDER BY extracted_date, id",
+                libsql::params![from, to],
+            )
+            .await?;
+        crate::db::map_rows(rows).await
+    }
+
+    pub async fn save_manual_expense(
+        &self,
+        id: Option<i64>,
+        input: &ManualExpenseInput,
+    ) -> Result<ManualExpenseSaved, ManualWriteError> {
+        if let Some(id) = id {
+            let Some(existing) = self
+                .get_pending_receipt(id)
+                .await
+                .map_err(write_db)?
+            else {
+                return Err(ManualWriteError::NotFound);
+            };
+            if existing.source.as_deref() != Some("manual") || existing.voided_at.is_some() {
+                return Err(ManualWriteError::NotFound);
+            }
+            if self
+                .pending_on_final_pack(id)
+                .await
+                .map_err(write_db)?
+            {
+                return Err(ManualWriteError::FinalPack);
+            }
+            if let Some(linked) = existing.linked_transaction_id {
+                if let Some(photo) = photo_ref(existing.photo_id.as_deref()) {
+                    self.detach_receipt_photo(linked, photo)
+                        .await
+                        .map_err(write_db)?;
+                }
+            }
+        }
+        self.validate_manual_input(input)
+            .await
+            .map_err(ManualWriteError::Invalid)?;
+        let (status, linked, flagged) = self
+            .match_manual_input(input)
+            .await
+            .map_err(write_db)?;
+        let client_id = match input.client_name.as_deref() {
+            Some(name) if !name.trim().is_empty() => Some(
+                self.ensure_claim_client(name.trim())
+                    .await
+                    .map_err(write_db)?,
+            ),
+            _ => None,
+        };
+        let now = chrono::Utc::now().timestamp();
+        let notes = blank_to_none(input.notes.as_deref());
+        let merchant = input.merchant.trim().chars().take(200).collect::<String>();
+        let claim_flags = if input.set_claim_flags || id.is_none() {
+            input.claim_flags.clone()
+        } else {
+            let existing = self
+                .get_pending_receipt(id.expect("update id"))
+                .await
+                .map_err(write_db)?
+                .ok_or(ManualWriteError::NotFound)?;
+            crate::claims::normalize_claim_flags(&existing.claim_flags).unwrap_or(None)
+        };
+        let id = if let Some(id) = id {
+            self.conn
+                .execute(
+                    "UPDATE pending_receipt SET
+                        extracted_amount = ?1,
+                        extracted_date = ?2,
+                        extracted_supplier = ?3,
+                        status = ?4,
+                        linked_transaction_id = ?5,
+                        flagged_for_review = ?6,
+                        account_scope = ?7,
+                        payment_kind = ?8,
+                        detail_source = 'manual',
+                        notes = ?9,
+                        currency = ?10,
+                        original_amount_cents = ?11,
+                        category_id = ?12,
+                        client_id = ?13,
+                        claim_flags = ?14,
+                        updated_at = ?15
+                     WHERE id = ?16 AND source = 'manual'",
+                    libsql::params![
+                        input.amount_cents,
+                        input.date_utc,
+                        merchant,
+                        status,
+                        linked,
+                        if flagged { 1_i64 } else { 0 },
+                        input.scope.as_str(),
+                        input.payment.as_str(),
+                        notes,
+                        input.currency.clone(),
+                        input.original_amount_cents,
+                        input.category_id,
+                        client_id,
+                        claim_flags.clone(),
+                        now,
+                        id,
+                    ],
+                )
+                .await
+                .map_err(write_db)?;
+            id
+        } else {
+            let mut rows = self
+                .conn
+                .query(
+                    "INSERT INTO pending_receipt (
+                        photo_id, extracted_amount, extracted_date, extracted_supplier, status,
+                        linked_transaction_id, created_at, updated_at, flagged_for_review,
+                        account_scope, payment_kind, source, detail_source, notes, currency,
+                        original_amount_cents, category_id, client_id, claim_flags
+                     ) VALUES (
+                        NULL, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'manual', 'manual',
+                        ?11, ?12, ?13, ?14, ?15, ?16
+                     ) RETURNING id",
+                    libsql::params![
+                        input.amount_cents,
+                        input.date_utc,
+                        merchant,
+                        status,
+                        linked,
+                        now,
+                        now,
+                        if flagged { 1_i64 } else { 0 },
+                        input.scope.as_str(),
+                        input.payment.as_str(),
+                        notes,
+                        input.currency.clone(),
+                        input.original_amount_cents,
+                        input.category_id,
+                        client_id,
+                        claim_flags,
+                    ],
+                )
+                .await
+                .map_err(write_db)?;
+            let row = rows
+                .next()
+                .await
+                .map_err(write_db)?
+                .ok_or_else(|| ManualWriteError::Invalid("manual expense was not stored".into()))?;
+            row.get::<i64>(0).map_err(write_db)?
+        };
+        let row = self
+            .get_pending_receipt(id)
+            .await
+            .map_err(write_db)?
+            .ok_or(ManualWriteError::NotFound)?;
+        let duplicates = self
+            .duplicate_expenses(input.amount_cents, input.date_utc, id)
+            .await
+            .map_err(write_db)?;
+        Ok(ManualExpenseSaved { row, duplicates })
+    }
+
+    pub async fn void_manual_expense(
+        &self,
+        id: i64,
+        reason: Option<&str>,
+    ) -> Result<crate::models::PendingReceipt, ManualWriteError> {
+        let Some(existing) = self
+            .get_pending_receipt(id)
+            .await
+            .map_err(write_db)?
+        else {
+            return Err(ManualWriteError::NotFound);
+        };
+        if existing.source.as_deref() != Some("manual") {
+            return Err(ManualWriteError::NotFound);
+        }
+        if existing.voided_at.is_some() {
+            return Err(ManualWriteError::Invalid("already voided".into()));
+        }
+        if self
+            .pending_on_final_pack(id)
+            .await
+            .map_err(write_db)?
+        {
+            return Err(ManualWriteError::FinalPack);
+        }
+        let reason = blank_to_none(reason).map(|s| s.chars().take(500).collect::<String>());
+        let now = chrono::Utc::now().timestamp();
+        self.conn
+            .execute(
+                "DELETE FROM claim_pack_line
+                 WHERE source_kind = 'pending_receipt' AND source_id = ?1",
+                libsql::params![id],
+            )
+            .await
+            .map_err(write_db)?;
+        self.conn
+            .execute(
+                "UPDATE pending_receipt
+                 SET voided_at = ?1, void_reason = ?2,
+                     claim_pack_id = NULL, claim_pack_id_2 = NULL, updated_at = ?1
+                 WHERE id = ?3 AND source = 'manual'",
+                libsql::params![now, reason, id],
+            )
+            .await
+            .map_err(write_db)?;
+        self.get_pending_receipt(id)
+            .await
+            .map_err(write_db)?
+            .ok_or(ManualWriteError::NotFound)
+    }
+
+    /// Link manual `account` expenses to a statement that arrived later.
+    /// Cash and unknown are left alone. No transaction row is inserted.
+    pub async fn link_arrived_account_expenses(&self) -> Result<usize> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT id FROM pending_receipt
+                 WHERE source = 'manual'
+                   AND payment_kind = 'account'
+                   AND voided_at IS NULL
+                   AND linked_transaction_id IS NULL
+                   AND extracted_amount IS NOT NULL
+                   AND extracted_date IS NOT NULL
+                   AND account_scope IN ('business', 'personal')
+                 ORDER BY id",
+                (),
+            )
+            .await?;
+        let mut ids = Vec::new();
+        while let Some(row) = rows.next().await? {
+            ids.push(row.get::<i64>(0)?);
+        }
+        let mut linked = 0;
+        for id in ids {
+            let Some(existing) = self.get_pending_receipt(id).await? else {
+                continue;
+            };
+            let Some(amount) = existing.extracted_amount else {
+                continue;
+            };
+            let Some(day) = existing.extracted_date else {
+                continue;
+            };
+            let scope = match existing.account_scope.as_deref() {
+                Some("business") => AccountScope::Business,
+                Some("personal") => AccountScope::Personal,
+                _ => continue,
+            };
+            let parsed = ParsedReceipt {
+                amount_cents: Some(amount),
+                date_utc: Some(day),
+                supplier: existing.extracted_supplier.clone(),
+                payment: PaymentKind::Account,
+            };
+            let candidates = self.list_open_debit_candidates(amount).await?;
+            if let MatchDecision::Matched { transaction_id } =
+                decide_manual_payment(PaymentKind::Account, &parsed, scope, &candidates)
+            {
+                if !self.claim_open_transaction(transaction_id).await? {
+                    continue;
+                }
+                let now = chrono::Utc::now().timestamp();
+                self.conn
+                    .execute(
+                        "UPDATE pending_receipt
+                         SET status = 'matched', linked_transaction_id = ?1,
+                             flagged_for_review = 0, updated_at = ?2
+                         WHERE id = ?3 AND linked_transaction_id IS NULL AND voided_at IS NULL",
+                        libsql::params![transaction_id, now, id],
+                    )
+                    .await?;
+                linked += 1;
+            }
+        }
+        Ok(linked)
+    }
+
+    pub async fn pending_on_final_pack(&self, id: i64) -> Result<bool> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT 1 FROM claim_pack_line l
+                 JOIN claim_pack p ON p.id = l.pack_id
+                 WHERE l.source_kind = 'pending_receipt'
+                   AND l.source_id = ?1
+                   AND p.status = 'final'
+                 UNION
+                 SELECT 1 FROM pending_receipt pr
+                 JOIN claim_pack p ON p.status = 'final' AND pr.id = ?1
+                   AND (p.id = pr.claim_pack_id OR p.id = pr.claim_pack_id_2)
+                 LIMIT 1",
+                libsql::params![id],
+            )
+            .await?;
+        Ok(rows.next().await?.is_some())
+    }
+
+    pub async fn final_pack_pending_ids(&self) -> Result<std::collections::HashSet<i64>> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT DISTINCT l.source_id
+                 FROM claim_pack_line l
+                 JOIN claim_pack p ON p.id = l.pack_id
+                 WHERE l.source_kind = 'pending_receipt' AND p.status = 'final'
+                 UNION
+                 SELECT pr.id FROM pending_receipt pr
+                 JOIN claim_pack p ON p.status = 'final'
+                   AND (p.id = pr.claim_pack_id OR p.id = pr.claim_pack_id_2)",
+                (),
+            )
+            .await?;
+        let mut ids = std::collections::HashSet::new();
+        while let Some(row) = rows.next().await? {
+            ids.insert(row.get::<i64>(0)?);
+        }
+        Ok(ids)
+    }
+
+    pub async fn claim_client_names(&self) -> Result<std::collections::HashMap<i64, String>> {
+        let mut rows = self
+            .conn
+            .query("SELECT id, name FROM claim_client", ())
+            .await?;
+        let mut names = std::collections::HashMap::new();
+        while let Some(row) = rows.next().await? {
+            names.insert(row.get::<i64>(0)?, row.get::<String>(1)?);
+        }
+        Ok(names)
+    }
+
+    pub async fn duplicate_expenses(
+        &self,
+        amount_cents: i64,
+        day: i64,
+        except_id: i64,
+    ) -> Result<Vec<ManualExpenseDuplicate>> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT id, extracted_supplier, extracted_date, extracted_amount, source
+                 FROM pending_receipt
+                 WHERE voided_at IS NULL
+                   AND id != ?1
+                   AND extracted_amount = ?2
+                   AND extracted_date IS NOT NULL",
+                libsql::params![except_id, amount_cents],
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let date: Option<i64> = row.get(2)?;
+            let Some(date) = date else { continue };
+            if days_apart(date, day) > 3 {
+                continue;
+            }
+            out.push(ManualExpenseDuplicate {
+                id: row.get(0)?,
+                merchant: row.get(1)?,
+                date_utc: Some(date),
+                amount_cents: row.get(3)?,
+                source: row.get(4)?,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn validate_manual_input(&self, input: &ManualExpenseInput) -> Result<(), String> {
+        if input.merchant.trim().is_empty() {
+            return Err("merchant is required".into());
+        }
+        if input.currency != "GBP" && input.original_amount_cents.is_none() {
+            return Err("foreign cash needs the original amount".into());
+        }
+        if let Some(category_id) = input.category_id {
+            let mut rows = self
+                .conn
+                .query(
+                    "SELECT 1 FROM categories WHERE id = ?1",
+                    libsql::params![category_id],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            if rows.next().await.map_err(|e| e.to_string())?.is_none() {
+                return Err("category not found".into());
+            }
+        }
+        Ok(())
+    }
+
+    async fn match_manual_input(
+        &self,
+        input: &ManualExpenseInput,
+    ) -> Result<(&'static str, Option<i64>, bool)> {
+        let parsed = ParsedReceipt {
+            amount_cents: Some(input.amount_cents),
+            date_utc: Some(input.date_utc),
+            supplier: Some(input.merchant.clone()),
+            payment: input.payment,
+        };
+        let candidates = if input.payment == PaymentKind::Account {
+            self.list_open_debit_candidates(input.amount_cents).await?
+        } else {
+            Vec::new()
+        };
+        let decision = decide_manual_payment(input.payment, &parsed, input.scope, &candidates);
+        let (status, linked) = match decision {
+            MatchDecision::Matched { transaction_id } => {
+                if self.claim_open_transaction(transaction_id).await? {
+                    ("matched", Some(transaction_id))
+                } else {
+                    ("unmatched", None)
+                }
+            }
+            MatchDecision::Pending { status } => (status, None),
+        };
+        let flagged = matches!((status, input.payment), ("unmatched", PaymentKind::Account));
+        Ok((status, linked, flagged))
+    }
+
+    async fn ensure_claim_client(&self, name: &str) -> Result<i64> {
+        let name = name.trim().chars().take(200).collect::<String>();
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT id FROM claim_client WHERE name = ?1",
+                libsql::params![name.clone()],
+            )
+            .await?;
+        if let Some(row) = rows.next().await? {
+            return Ok(row.get::<i64>(0)?);
+        }
+        let now = chrono::Utc::now().timestamp();
+        self.conn
+            .execute(
+                "INSERT INTO claim_client (name, short_code, active, created_at)
+                 VALUES (?1, NULL, 1, ?2)",
+                libsql::params![name, now],
+            )
+            .await?;
+        Ok(self.conn.last_insert_rowid())
+    }
+}
+
+fn photo_ref(photo_id: Option<&str>) -> Option<&str> {
+    photo_id.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn write_db(err: impl Into<anyhow::Error>) -> ManualWriteError {
+    ManualWriteError::Db(err.into())
+}
+
+fn blank_to_none(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(2000).collect())
 }
 
 const THUMB_MAX: usize = 8_000_000;
@@ -1475,7 +2075,7 @@ mod tests {
             "photo-match",
             AccountScope::Business,
             &parsed(1850, day, PaymentKind::Account),
-            "test",
+            "immich",
             "",
         )
         .await
@@ -1485,7 +2085,7 @@ mod tests {
             "photo-penny",
             AccountScope::Business,
             &parsed(1851, day, PaymentKind::Account),
-            "test",
+            "immich",
             "",
         )
         .await
@@ -1495,7 +2095,7 @@ mod tests {
             "photo-later",
             AccountScope::Business,
             &parsed(740, day, PaymentKind::Account),
-            "test",
+            "immich",
             "",
         )
         .await
@@ -2507,5 +3107,299 @@ mod tests {
         let body = authed.bytes().await.unwrap();
         assert_eq!(body.as_ref(), bytes.as_slice());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn manual_input(
+        amount: i64,
+        day: i64,
+        merchant: &str,
+        payment: PaymentKind,
+        scope: AccountScope,
+    ) -> ManualExpenseInput {
+        ManualExpenseInput {
+            date_utc: day,
+            merchant: merchant.into(),
+            amount_cents: amount,
+            currency: "GBP".into(),
+            original_amount_cents: None,
+            payment,
+            scope,
+            category_id: None,
+            claim_flags: None,
+            set_claim_flags: true,
+            client_name: None,
+            notes: None,
+        }
+    }
+
+    async fn txn_count(db: &Db) -> i64 {
+        let mut rows = db
+            .conn
+            .query("SELECT count(*) FROM transactions", ())
+            .await
+            .unwrap();
+        rows.next().await.unwrap().unwrap().get(0).unwrap()
+    }
+
+    #[test]
+    fn manual_payment_kind_rules_use_live_stored_values() {
+        let day = ymd_midnight(2026, 11, 12).unwrap();
+        let hit = [candidate(7, 1850, day, AccountScope::Business)];
+        let parsed = parsed(1850, day, PaymentKind::Account);
+        assert_eq!(
+            decide_manual_payment(PaymentKind::Cash, &parsed, AccountScope::Business, &hit),
+            MatchDecision::Pending { status: "cash" }
+        );
+        assert_eq!(
+            decide_manual_payment(PaymentKind::Unknown, &parsed, AccountScope::Business, &hit),
+            MatchDecision::Pending {
+                status: "unmatched"
+            }
+        );
+        assert_eq!(
+            decide_manual_payment(PaymentKind::Account, &parsed, AccountScope::Business, &hit),
+            MatchDecision::Matched { transaction_id: 7 }
+        );
+        assert_eq!(
+            decide_manual_payment(
+                PaymentKind::Account,
+                &parsed,
+                AccountScope::Business,
+                &[candidate(8, 1850, day + 4 * 86_400, AccountScope::Business)]
+            ),
+            MatchDecision::Pending {
+                status: "unmatched"
+            }
+        );
+        assert_eq!(parse_payment_kind("card").unwrap(), PaymentKind::Account);
+        assert_eq!(parse_payment_kind("card").unwrap().as_str(), "account");
+        assert!(parse_payment_kind("card_off_statement").is_err());
+        assert!(parse_payment_kind("other").is_err());
+        assert!(!manual_expense_needs_details(
+            Some(1850),
+            Some(day),
+            Some("ACME"),
+            Some("unknown"),
+            Some("business")
+        ));
+        assert!(!manual_expense_needs_details(
+            Some(1850),
+            Some(day),
+            Some("ACME"),
+            Some("cash"),
+            Some("personal")
+        ));
+    }
+
+    #[tokio::test]
+    async fn manual_expense_duplicate_void_pack_and_later_statement() {
+        let db = test_db().await;
+        let tide = db
+            .create_manual_account("Tide Current Account", "business_current", None)
+            .await
+            .unwrap();
+        let day = ymd_midnight(2026, 11, 12).unwrap();
+        let before = txn_count(&db).await;
+
+        let mut cash = manual_input(900, day, "KIOSK", PaymentKind::Cash, AccountScope::Personal);
+        cash.currency = "EUR".into();
+        cash.original_amount_cents = Some(1000);
+        cash.notes = Some("taxi".into());
+        cash.client_name = Some("Northwind".into());
+        let category = db.create_category("Travel", None, None, None).await.unwrap();
+        cash.category_id = Some(category);
+        let saved = db.save_manual_expense(None, &cash).await.unwrap();
+        assert_eq!(saved.row.source.as_deref(), Some("manual"));
+        assert_eq!(saved.row.detail_source.as_deref(), Some("manual"));
+        assert_eq!(saved.row.photo_id, None);
+        assert_eq!(saved.row.payment_kind.as_deref(), Some("cash"));
+        assert_eq!(saved.row.status, "cash");
+        assert!(!saved.row.flagged_for_review);
+        assert_eq!(saved.row.currency.as_deref(), Some("EUR"));
+        assert_eq!(saved.row.original_amount_cents, Some(1000));
+        assert_eq!(saved.row.extracted_amount, Some(900));
+        assert!(saved.row.client_id.is_some());
+        assert!(!manual_expense_needs_details(
+            saved.row.extracted_amount,
+            saved.row.extracted_date,
+            saved.row.extracted_supplier.as_deref(),
+            saved.row.payment_kind.as_deref(),
+            saved.row.account_scope.as_deref(),
+        ));
+        assert_eq!(txn_count(&db).await, before);
+
+        let txn_id = db
+            .upsert_transaction(
+                tide.id,
+                "stmt-1",
+                day + 86_400,
+                "ACME",
+                1850,
+                "GBP",
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let account = manual_input(
+            1850,
+            day,
+            "ACME",
+            PaymentKind::Account,
+            AccountScope::Business,
+        );
+        let pending = db.save_manual_expense(None, &account).await.unwrap();
+        assert_eq!(pending.row.status, "matched");
+        assert_eq!(pending.row.linked_transaction_id, Some(txn_id));
+        assert_eq!(pending.row.payment_kind.as_deref(), Some("account"));
+
+        let unknown = manual_input(
+            1850,
+            day,
+            "MILE",
+            PaymentKind::Unknown,
+            AccountScope::Business,
+        );
+        let unknown_row = db.save_manual_expense(None, &unknown).await.unwrap();
+        assert_eq!(unknown_row.row.status, "unmatched");
+        assert_eq!(unknown_row.row.linked_transaction_id, None);
+        assert!(unknown_row
+            .duplicates
+            .iter()
+            .any(|dup| dup.id == pending.row.id));
+        assert_eq!(
+            db.list_manual_expenses(None, None).await.unwrap().len(),
+            3
+        );
+
+        let later = manual_input(
+            2222,
+            day,
+            "LATER",
+            PaymentKind::Account,
+            AccountScope::Business,
+        );
+        let waiting = db.save_manual_expense(None, &later).await.unwrap();
+        assert_eq!(waiting.row.status, "unmatched");
+        assert!(waiting.row.flagged_for_review);
+        assert!(!manual_expense_needs_details(
+            waiting.row.extracted_amount,
+            waiting.row.extracted_date,
+            waiting.row.extracted_supplier.as_deref(),
+            waiting.row.payment_kind.as_deref(),
+            waiting.row.account_scope.as_deref(),
+        ));
+        let arrived = db
+            .upsert_transaction(
+                tide.id,
+                "stmt-2",
+                day,
+                "LATER",
+                2222,
+                "GBP",
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let txns_before_link = txn_count(&db).await;
+        let linked = db.link_arrived_account_expenses().await.unwrap();
+        assert_eq!(linked, 1);
+        assert_eq!(txn_count(&db).await, txns_before_link);
+        let linked_row = db.get_pending_receipt(waiting.row.id).await.unwrap().unwrap();
+        assert_eq!(linked_row.linked_transaction_id, Some(arrived));
+        assert_eq!(linked_row.status, "matched");
+        let cash_still = db.get_pending_receipt(saved.row.id).await.unwrap().unwrap();
+        assert_eq!(cash_still.linked_transaction_id, None);
+        let unknown_still = db
+            .get_pending_receipt(unknown_row.row.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unknown_still.linked_transaction_id, None);
+
+        let remix = crate::claims::normalize_claim_flags(&[crate::claims::REMIXMIX.into()])
+            .unwrap();
+        db.update_pending_receipt_claim_flags(linked_row.id, remix.as_deref())
+            .await
+            .unwrap();
+        db.update_transaction_claim_flags(arrived, remix.as_deref())
+            .await
+            .unwrap();
+        let set = crate::claim_packs::generate(&db, day).await.unwrap();
+        let lines: Vec<_> = set
+            .packs
+            .iter()
+            .flat_map(|pack| pack.lines.iter())
+            .filter(|line| line.amount_cents == 2222)
+            .collect();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(set.source_total_cents(), 2222);
+
+        let manual_pack = manual_input(
+            450,
+            day,
+            "STALL",
+            PaymentKind::Cash,
+            AccountScope::Personal,
+        );
+        let packed = db.save_manual_expense(None, &manual_pack).await.unwrap();
+        db.update_pending_receipt_claim_flags(packed.row.id, remix.as_deref())
+            .await
+            .unwrap();
+        let packs = crate::claim_packs::generate(&db, day + 1).await.unwrap();
+        let stall = packs
+            .packs
+            .iter()
+            .flat_map(|pack| pack.lines.iter())
+            .find(|line| line.supplier == "STALL")
+            .unwrap();
+        assert_eq!(stall.receipt_link, "No receipt (manual entry)");
+        assert!(!stall.receipt_link.starts_with("immich:"));
+
+        let blocked = db.save_manual_expense(Some(packed.row.id), &manual_pack).await;
+        assert!(matches!(blocked, Err(ManualWriteError::FinalPack)));
+        let blocked_void = db.void_manual_expense(packed.row.id, Some("wrong")).await;
+        assert!(matches!(blocked_void, Err(ManualWriteError::FinalPack)));
+        let still = db.get_pending_receipt(packed.row.id).await.unwrap().unwrap();
+        assert!(still.voided_at.is_none());
+
+        let loose = manual_input(333, day, "LOOSE", PaymentKind::Cash, AccountScope::Personal);
+        let loose_row = db.save_manual_expense(None, &loose).await.unwrap();
+        let voided = db
+            .void_manual_expense(loose_row.row.id, Some("entered twice"))
+            .await
+            .unwrap();
+        assert!(voided.voided_at.is_some());
+        assert!(db
+            .list_manual_expenses(None, None)
+            .await
+            .unwrap()
+            .iter()
+            .all(|row| row.id != loose_row.row.id));
+        assert!(db
+            .list_pending_receipts()
+            .await
+            .unwrap()
+            .iter()
+            .all(|row| row.id != loose_row.row.id));
+        let kept = db
+            .get_pending_receipt(loose_row.row.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(kept.voided_at.is_some());
     }
 }

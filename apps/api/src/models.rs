@@ -399,7 +399,7 @@ impl FromLibsqlRow for Transaction {
 #[derive(Debug, Clone, Serialize)]
 pub struct PendingReceipt {
     pub id: i64,
-    pub photo_id: String,
+    pub photo_id: Option<String>,
     pub extracted_amount: Option<i64>,
     pub extracted_date: Option<i64>,
     pub extracted_supplier: Option<String>,
@@ -408,10 +408,19 @@ pub struct PendingReceipt {
     pub flagged_for_review: bool,
     pub account_scope: Option<String>,
     pub payment_kind: Option<String>,
+    /// Adapter name: `immich`, `email`, or `manual`. Not how the amount was typed.
+    pub source: Option<String>,
     /// `ocr` or `manual`. Null only if the column is absent.
     pub detail_source: Option<String>,
     /// Original OCR text. A hand edit does not replace this.
     pub ocr_text: Option<String>,
+    pub notes: Option<String>,
+    pub currency: Option<String>,
+    pub original_amount_cents: Option<i64>,
+    pub category_id: Option<i64>,
+    pub client_id: Option<i64>,
+    pub voided_at: Option<i64>,
+    pub void_reason: Option<String>,
     #[serde(default)]
     pub claim_flags: Vec<String>,
     pub created_at: i64,
@@ -423,7 +432,7 @@ impl FromLibsqlRow for PendingReceipt {
         let c = ColumnIndex::new(row);
         Ok(Self {
             id: col!(c, row, "id"),
-            photo_id: col!(c, row, "photo_id"),
+            photo_id: col_opt!(c, row, "photo_id"),
             extracted_amount: col_opt!(c, row, "extracted_amount"),
             extracted_date: col_opt!(c, row, "extracted_date"),
             extracted_supplier: col_opt!(c, row, "extracted_supplier"),
@@ -435,8 +444,16 @@ impl FromLibsqlRow for PendingReceipt {
             },
             account_scope: col_opt!(c, row, "account_scope"),
             payment_kind: col_opt!(c, row, "payment_kind"),
+            source: col_opt!(c, row, "source"),
             detail_source: col_opt!(c, row, "detail_source"),
             ocr_text: col_opt!(c, row, "ocr_text"),
+            notes: col_opt!(c, row, "notes"),
+            currency: col_opt!(c, row, "currency"),
+            original_amount_cents: col_opt!(c, row, "original_amount_cents"),
+            category_id: col_opt!(c, row, "category_id"),
+            client_id: col_opt!(c, row, "client_id"),
+            voided_at: col_opt!(c, row, "voided_at"),
+            void_reason: col_opt!(c, row, "void_reason"),
             claim_flags: {
                 let raw: Option<String> = col_opt!(c, row, "claim_flags");
                 crate::claims::parse_stored(raw.as_deref())
