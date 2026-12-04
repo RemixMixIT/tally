@@ -530,7 +530,7 @@ pub async fn store_email(
     )
     .map_err(anyhow::Error::msg)?;
     let parsed_fields = receipt::parse_receipt(&extraction.text);
-    let candidates = db.open_business_candidates(&parsed_fields).await?;
+    let candidates = db.open_match_candidates(&parsed_fields).await?;
     let decision = receipt::decide(&parsed_fields, AccountScope::Business, &candidates);
     let (status, linked) = match decision {
         MatchDecision::Matched { transaction_id } => ("matched", Some(transaction_id)),
@@ -945,7 +945,8 @@ async fn tally_channel_active() -> Option<bool> {
 }
 
 impl Db {
-    pub async fn open_business_candidates(
+    /// Open debits of this amount on every connected or imported account.
+    pub async fn open_match_candidates(
         &self,
         parsed: &receipt::ParsedReceipt,
     ) -> Result<Vec<MatchCandidate>> {
@@ -1104,7 +1105,7 @@ Content-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n--bound--\r\n"
     }
 
     #[test]
-    fn matcher_stays_exact_amount_within_three_days_on_business() {
+    fn matcher_uses_exact_amount_within_three_days_on_any_account() {
         let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 1)
             .unwrap()
             .and_hms_opt(0, 0, 0)
@@ -1130,9 +1131,13 @@ Content-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n--bound--\r\n"
             timestamp: day + 4 * 86_400,
             scope: AccountScope::Business,
         };
-        let (_, matched) = match_text(text, &[hit]);
-        assert_eq!(matched, MatchDecision::Matched { transaction_id: 7 });
-        let (_, other) = match_text(text, &[personal, late]);
+        let (_, matched) = match_text(text, &[personal]);
+        assert_eq!(matched, MatchDecision::Matched { transaction_id: 8 });
+        let (_, business) = match_text(text, &[hit]);
+        assert_eq!(business, MatchDecision::Matched { transaction_id: 7 });
+        let (_, both) = match_text(text, &[hit, personal]);
+        assert!(matches!(both, MatchDecision::Pending { .. }));
+        let (_, other) = match_text(text, &[late]);
         assert!(matches!(other, MatchDecision::Pending { .. }));
         let _ = PaymentKind::Account;
     }

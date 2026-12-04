@@ -192,7 +192,7 @@ pub fn days_apart(txn_ts: i64, receipt_midnight_utc: i64) -> i64 {
 
 /// Payment-kind rule for a no-receipt manual expense.
 /// `cash` and `unknown` are never linked. `account` uses the normal matcher
-/// (exact amount, ±3 days) and stays pending when nothing matches.
+/// (exact amount, ±3 days, every account) and stays pending when nothing matches.
 /// `card` is not a stored kind: the parser already turns it into `account`.
 pub fn decide_manual_payment(
     payment: PaymentKind,
@@ -209,13 +209,16 @@ pub fn decide_manual_payment(
     }
 }
 
-/// Exact amount, transaction date within ±3 calendar days, then account scope.
+/// Exact amount, transaction date within ±3 calendar days, on any account.
+/// `scope` is the receipt's Business/Personal value. It stays on the receipt
+/// and does not choose which accounts are searched.
 /// Cash is never linked. Zero or several hits stay pending.
 pub fn decide(
     parsed: &ParsedReceipt,
     scope: AccountScope,
     candidates: &[MatchCandidate],
 ) -> MatchDecision {
+    let _ = scope;
     if parsed.payment == PaymentKind::Cash {
         return MatchDecision::Pending { status: "cash" };
     }
@@ -224,9 +227,9 @@ pub fn decide(
             status: "unmatched",
         };
     };
-    let mut hits = candidates.iter().filter(|c| {
-        c.amount_cents == amount && c.scope == scope && days_apart(c.timestamp, day) <= 3
-    });
+    let mut hits = candidates
+        .iter()
+        .filter(|c| c.amount_cents == amount && days_apart(c.timestamp, day) <= 3);
     match (hits.next(), hits.next()) {
         (Some(hit), None) => MatchDecision::Matched {
             transaction_id: hit.transaction_id,
@@ -1488,20 +1491,25 @@ impl Db {
             .ok_or(ManualWriteError::NotFound)
     }
 
-    /// Link manual `account` expenses to a statement that arrived later.
-    /// Cash and unknown are left alone. No transaction row is inserted.
+    /// Link a pending photo, email, or manual account receipt to a debit that
+    /// is already in Tally. Business/Personal does not limit the account.
+    /// Cash, manual unknown, and an already matched receipt are left as they are.
+    /// No transaction row is inserted.
     pub async fn link_arrived_account_expenses(&self) -> Result<usize> {
         let mut rows = self
             .conn
             .query(
                 "SELECT id FROM pending_receipt
-                 WHERE source = 'manual'
-                   AND payment_kind = 'account'
-                   AND voided_at IS NULL
+                 WHERE voided_at IS NULL
                    AND linked_transaction_id IS NULL
                    AND extracted_amount IS NOT NULL
                    AND extracted_date IS NOT NULL
                    AND account_scope IN ('business', 'personal')
+                   AND COALESCE(payment_kind, '') != 'cash'
+                   AND (
+                        (COALESCE(source, '') = 'manual' AND payment_kind = 'account')
+                     OR COALESCE(source, '') IN ('email', 'immich')
+                   )
                  ORDER BY id",
                 (),
             )
@@ -1515,6 +1523,9 @@ impl Db {
             let Some(existing) = self.get_pending_receipt(id).await? else {
                 continue;
             };
+            if existing.linked_transaction_id.is_some() {
+                continue;
+            }
             let Some(amount) = existing.extracted_amount else {
                 continue;
             };
@@ -1526,17 +1537,34 @@ impl Db {
                 Some("personal") => AccountScope::Personal,
                 _ => continue,
             };
+            let payment = if existing.source.as_deref() == Some("manual") {
+                PaymentKind::Account
+            } else {
+                match existing.payment_kind.as_deref() {
+                    Some("cash") => PaymentKind::Cash,
+                    Some("account") => PaymentKind::Account,
+                    _ => PaymentKind::Unknown,
+                }
+            };
             let parsed = ParsedReceipt {
                 amount_cents: Some(amount),
                 date_utc: Some(day),
                 supplier: existing.extracted_supplier.clone(),
-                payment: PaymentKind::Account,
+                payment,
             };
             let candidates = self.list_open_debit_candidates(amount).await?;
-            if let MatchDecision::Matched { transaction_id } =
+            let decision = if existing.source.as_deref() == Some("manual") {
                 decide_manual_payment(PaymentKind::Account, &parsed, scope, &candidates)
-            {
-                if !self.claim_open_transaction(transaction_id).await? {
+            } else {
+                decide(&parsed, scope, &candidates)
+            };
+            if let MatchDecision::Matched { transaction_id } = decision {
+                let claimed = if let Some(photo) = photo_ref(existing.photo_id.as_deref()) {
+                    self.attach_receipt_photo(transaction_id, photo).await?
+                } else {
+                    self.claim_open_transaction(transaction_id).await?
+                };
+                if !claimed {
                     continue;
                 }
                 let now = chrono::Utc::now().timestamp();
@@ -1979,7 +2007,7 @@ mod tests {
     }
 
     #[test]
-    fn one_penny_or_four_days_or_wrong_account_is_pending() {
+    fn one_penny_or_four_days_is_pending() {
         let day = ymd_midnight(2026, 11, 12).unwrap();
         let scope = AccountScope::Business;
         let receipt = parsed(1850, day, PaymentKind::Account);
@@ -2019,19 +2047,44 @@ mod tests {
             decide(
                 &receipt,
                 scope,
-                &[candidate(1, 1850, day, AccountScope::Personal)]
+                &[
+                    candidate(1, 1850, day, scope),
+                    candidate(2, 1850, day + 86_400, scope)
+                ]
             ),
             MatchDecision::Pending {
                 status: "unmatched"
             }
         );
+    }
+
+    #[test]
+    fn account_scope_does_not_limit_candidates() {
+        let day = ymd_midnight(2026, 11, 12).unwrap();
+        let receipt = parsed(1850, day, PaymentKind::Account);
         assert_eq!(
             decide(
                 &receipt,
-                scope,
+                AccountScope::Business,
+                &[candidate(1, 1850, day, AccountScope::Personal)]
+            ),
+            MatchDecision::Matched { transaction_id: 1 }
+        );
+        assert_eq!(
+            decide(
+                &receipt,
+                AccountScope::Personal,
+                &[candidate(2, 1850, day, AccountScope::Business)]
+            ),
+            MatchDecision::Matched { transaction_id: 2 }
+        );
+        assert_eq!(
+            decide(
+                &receipt,
+                AccountScope::Business,
                 &[
-                    candidate(1, 1850, day, scope),
-                    candidate(2, 1850, day + 86_400, scope)
+                    candidate(1, 1850, day, AccountScope::Personal),
+                    candidate(2, 1850, day, AccountScope::Business),
                 ]
             ),
             MatchDecision::Pending {
@@ -3492,5 +3545,166 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(kept.voided_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn pending_receipts_match_across_account_scope() {
+        let db = test_db().await;
+        let personal = db
+            .create_manual_account("Barclays Bank Account", "current", None)
+            .await
+            .unwrap();
+        let business = db
+            .create_manual_account("Tide Current Account", "business_current", None)
+            .await
+            .unwrap();
+        let day = ymd_midnight(2026, 11, 12).unwrap();
+        let debit = |account, external, amount| {
+            let db = &db;
+            async move {
+                db.upsert_transaction(
+                    account, external, day, "SHOP", amount, "GBP", false, false, None, None,
+                    None, None, None, None,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let personal_hit = debit(personal.id, "p-hit", 1850).await;
+        let business_hit = debit(business.id, "b-hit", 740).await;
+        let _personal_tie = debit(personal.id, "p-tie", 500).await;
+        let _business_tie = debit(business.id, "b-tie", 500).await;
+        let already_txn = debit(business.id, "b-kept", 999).await;
+        let fresh_personal = debit(personal.id, "p-fresh", 321).await;
+        let fresh_business = debit(business.id, "b-fresh", 654).await;
+
+        ingest_parsed(
+            &db,
+            "photo-business-on-personal",
+            AccountScope::Business,
+            &parsed(321, day, PaymentKind::Account),
+            "immich",
+            "",
+        )
+        .await
+        .unwrap();
+        ingest_parsed(
+            &db,
+            "photo-personal-on-business",
+            AccountScope::Personal,
+            &parsed(654, day, PaymentKind::Account),
+            "immich",
+            "",
+        )
+        .await
+        .unwrap();
+        let business_photo = pending_row(&db, "photo-business-on-personal").await;
+        let personal_photo = pending_row(&db, "photo-personal-on-business").await;
+        assert_eq!(business_photo.linked, Some(fresh_personal));
+        assert_eq!(personal_photo.linked, Some(fresh_business));
+
+        let now = chrono::Utc::now().timestamp();
+        let insert = |source: &'static str,
+                      photo: Option<&'static str>,
+                      intake: Option<&'static str>,
+                      amount: i64,
+                      scope: &'static str,
+                      status: &'static str,
+                      linked: Option<i64>| {
+            let db = &db;
+            async move {
+                db.conn
+                    .execute(
+                        "INSERT INTO pending_receipt (
+                            photo_id, extracted_amount, extracted_date, status,
+                            linked_transaction_id, created_at, updated_at,
+                            extracted_supplier, flagged_for_review, account_scope,
+                            payment_kind, source, detail_source, intake_ref, currency
+                         ) VALUES (
+                            ?1, ?2, ?3, ?4, ?5, ?6, ?6, 'SHOP', ?7, ?8,
+                            'account', ?9, 'ocr', ?10, 'GBP'
+                         )",
+                        libsql::params![
+                            photo,
+                            amount,
+                            day,
+                            status,
+                            linked,
+                            now,
+                            if status == "matched" { 0_i64 } else { 1 },
+                            scope,
+                            source,
+                            intake,
+                        ],
+                    )
+                    .await
+                    .unwrap();
+                db.conn.last_insert_rowid()
+            }
+        };
+        let email_id = insert(
+            "email",
+            None,
+            Some("IN-SYNTH-EMAIL"),
+            1850,
+            "business",
+            "unmatched",
+            None,
+        )
+        .await;
+        let photo_id = insert(
+            "immich",
+            Some("photo-pending-personal"),
+            None,
+            740,
+            "personal",
+            "unmatched",
+            None,
+        )
+        .await;
+        let tie_id = insert(
+            "email",
+            None,
+            Some("IN-SYNTH-TIE"),
+            500,
+            "business",
+            "unmatched",
+            None,
+        )
+        .await;
+        let kept_id = insert(
+            "email",
+            None,
+            Some("IN-SYNTH-KEPT"),
+            999,
+            "personal",
+            "matched",
+            Some(already_txn),
+        )
+        .await;
+
+        let linked = db.link_arrived_account_expenses().await.unwrap();
+        assert_eq!(linked, 2);
+        let email = db.get_pending_receipt(email_id).await.unwrap().unwrap();
+        assert_eq!(email.status, "matched");
+        assert_eq!(email.linked_transaction_id, Some(personal_hit));
+        assert_eq!(email.account_scope.as_deref(), Some("business"));
+        let photo = db.get_pending_receipt(photo_id).await.unwrap().unwrap();
+        assert_eq!(photo.status, "matched");
+        assert_eq!(photo.linked_transaction_id, Some(business_hit));
+        assert_eq!(photo.account_scope.as_deref(), Some("personal"));
+        let on_txn: String = scalar_string(
+            &db,
+            "SELECT receipt_photo_id FROM transactions WHERE id = ?1",
+            business_hit,
+        )
+        .await;
+        assert_eq!(on_txn, "photo-pending-personal");
+        let tie = db.get_pending_receipt(tie_id).await.unwrap().unwrap();
+        assert_eq!(tie.status, "unmatched");
+        assert_eq!(tie.linked_transaction_id, None);
+        let kept = db.get_pending_receipt(kept_id).await.unwrap().unwrap();
+        assert_eq!(kept.status, "matched");
+        assert_eq!(kept.linked_transaction_id, Some(already_txn));
     }
 }

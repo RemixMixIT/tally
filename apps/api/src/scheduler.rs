@@ -135,14 +135,15 @@ pub async fn start_scheduler(state: Arc<AppState>) -> Result<JobScheduler> {
         info!("tally intake consumer off (TALLY_INTAKE_CONSUMER is not 1)");
     }
 
-    // Link a manual account expense when a later statement is already in Tally.
-    // This does not insert a transaction and does not change the importers.
+    // Link a pending photo, email, or manual account receipt when the debit
+    // is already in Tally. This does not insert a transaction and does not
+    // change the importers. Already matched receipts are left as they are.
     let state_clone = state.clone();
     let manual_match_job = Job::new_async("0 */2 * * * *", move |_uuid, _l| {
         let state = state_clone.clone();
         Box::pin(async move {
             if let Err(e) = state.db.link_arrived_account_expenses().await {
-                error!("manual account match failed: {e:#}");
+                error!("pending receipt match failed: {e:#}");
             }
         })
     })?;
@@ -163,7 +164,7 @@ pub async fn start_scheduler(state: Arc<AppState>) -> Result<JobScheduler> {
             }
         }
         if let Err(e) = startup_state.db.link_arrived_account_expenses().await {
-            error!("startup manual account match failed: {e:#}");
+            error!("startup pending receipt match failed: {e:#}");
         }
     });
     Ok(sched)
@@ -264,6 +265,6 @@ pub async fn run_all_consents(state: Arc<AppState>) {
         }
     }
     if let Err(e) = state.db.link_arrived_account_expenses().await {
-        error!("manual account match after sync failed: {e:#}");
+        error!("pending receipt match after sync failed: {e:#}");
     }
 }
