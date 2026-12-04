@@ -540,6 +540,7 @@ pub async fn store_email(
     let detail = if parsed_fields.amount_cents.is_some() { "ocr" } else { "manual" };
     let now = chrono::Utc::now().timestamp();
     let flagged = if status == "matched" { 0_i64 } else { 1 };
+    let payment = receipt::payment_recorded_on_match(parsed_fields.payment, status);
     db.conn
         .execute(
             "INSERT INTO pending_receipt (
@@ -559,7 +560,7 @@ pub async fn store_email(
                 now,
                 parsed_fields.supplier.clone(),
                 flagged,
-                parsed_fields.payment.as_str(),
+                payment.as_str(),
                 extraction.text,
                 detail,
                 blank(&item.id),

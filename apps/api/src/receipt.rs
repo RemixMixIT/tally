@@ -59,6 +59,17 @@ impl PaymentKind {
     }
 }
 
+/// A linked bank debit is an account payment. On a photo or email receipt,
+/// `unknown` means the payment was not set. It must not stay blank once the
+/// debit is linked, or the Receipts page keeps showing Needs details.
+pub fn payment_recorded_on_match(payment: PaymentKind, status: &str) -> PaymentKind {
+    if status == "matched" && payment == PaymentKind::Unknown {
+        PaymentKind::Account
+    } else {
+        payment
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedReceipt {
     pub amount_cents: Option<i64>,
@@ -896,7 +907,7 @@ async fn ingest_parsed(
         linked_transaction_id: linked,
         flagged,
         scope,
-        payment: parsed.payment,
+        payment: payment_recorded_on_match(parsed.payment, status),
         source,
         ocr_text,
     })
@@ -954,6 +965,17 @@ impl Db {
     }
 
     pub(crate) async fn list_open_debit_candidates(&self, amount_cents: i64) -> Result<Vec<MatchCandidate>> {
+        self.open_debit_candidates(amount_cents, None).await
+    }
+
+    /// `except_receipt_id` keeps the debit this receipt already links, so saving
+    /// the same details again does not treat that link as a block and clear it.
+    async fn open_debit_candidates(
+        &self,
+        amount_cents: i64,
+        except_receipt_id: Option<i64>,
+    ) -> Result<Vec<MatchCandidate>> {
+        let except = except_receipt_id.unwrap_or(0);
         let mut rows = self
             .conn
             .query(
@@ -968,8 +990,9 @@ impl Db {
                        SELECT 1 FROM pending_receipt p
                        WHERE p.linked_transaction_id = t.id
                          AND p.voided_at IS NULL
+                         AND p.id != ?2
                    )",
-                libsql::params![amount_cents],
+                libsql::params![amount_cents, except],
             )
             .await?;
         let mut out = Vec::new();
@@ -1069,25 +1092,19 @@ impl Db {
             supplier: supplier.clone(),
             payment: details.payment,
         };
-        let decision = if parsed.payment == PaymentKind::Unknown {
-            MatchDecision::Pending {
-                status: "unmatched",
+        let candidates = match parsed.amount_cents {
+            Some(amount) if parsed.payment != PaymentKind::Cash => {
+                self.open_debit_candidates(amount, Some(id)).await?
             }
-        } else {
-            let candidates = match parsed.amount_cents {
-                Some(amount) if parsed.payment != PaymentKind::Cash => {
-                    self.list_open_debit_candidates(amount).await?
-                }
-                _ => Vec::new(),
-            };
-            decide(&parsed, details.scope, &candidates)
+            _ => Vec::new(),
         };
+        let decision = decide(&parsed, details.scope, &candidates);
         let (status, linked) = match decision {
             MatchDecision::Matched { transaction_id } => {
                 let attached = if let Some(photo) = photo_ref(existing.photo_id.as_deref()) {
                     self.attach_receipt_photo(transaction_id, photo).await?
                 } else {
-                    self.claim_open_transaction(transaction_id).await?
+                    self.debit_is_open(transaction_id, Some(id)).await?
                 };
                 if attached {
                     ("matched", Some(transaction_id))
@@ -1125,7 +1142,7 @@ impl Db {
                     linked,
                     if flagged { 1_i64 } else { 0 },
                     details.scope.as_str(),
-                    details.payment.as_str(),
+                    payment_recorded_on_match(details.payment, status).as_str(),
                     now,
                     id,
                 ],
@@ -1166,6 +1183,16 @@ impl Db {
 
     /// True when this debit is still free to link. Does not write a photo id.
     async fn claim_open_transaction(&self, transaction_id: i64) -> Result<bool> {
+        self.debit_is_open(transaction_id, None).await
+    }
+
+    /// `except_receipt_id` is the receipt being saved. Its own link is not a conflict.
+    async fn debit_is_open(
+        &self,
+        transaction_id: i64,
+        except_receipt_id: Option<i64>,
+    ) -> Result<bool> {
+        let except = except_receipt_id.unwrap_or(0);
         let mut rows = self
             .conn
             .query(
@@ -1177,8 +1204,9 @@ impl Db {
                        SELECT 1 FROM pending_receipt p
                        WHERE p.linked_transaction_id = t.id
                          AND p.voided_at IS NULL
+                         AND p.id != ?2
                    )",
-                libsql::params![transaction_id],
+                libsql::params![transaction_id, except],
             )
             .await?;
         Ok(rows.next().await?.is_some())
@@ -1573,7 +1601,11 @@ impl Db {
                     .execute(
                         "UPDATE pending_receipt
                          SET status = 'matched', linked_transaction_id = ?1,
-                             flagged_for_review = 0, updated_at = ?2
+                             flagged_for_review = 0, updated_at = ?2,
+                             payment_kind = CASE
+                                 WHEN COALESCE(payment_kind, '') IN ('', 'unknown') THEN 'account'
+                                 ELSE payment_kind
+                             END
                          WHERE id = ?3 AND linked_transaction_id IS NULL AND voided_at IS NULL",
                         libsql::params![transaction_id, now, id],
                     )
@@ -1586,6 +1618,21 @@ impl Db {
                 linked += 1;
             }
         }
+        // A receipt matched earlier can still have payment left as Not set.
+        // Filling that does not change the link or any unmatched receipt.
+        let now = chrono::Utc::now().timestamp();
+        self.conn
+            .execute(
+                "UPDATE pending_receipt
+                 SET payment_kind = 'account', updated_at = ?1
+                 WHERE voided_at IS NULL
+                   AND status = 'matched'
+                   AND linked_transaction_id IS NOT NULL
+                   AND COALESCE(payment_kind, '') IN ('', 'unknown')
+                   AND COALESCE(source, '') != 'manual'",
+                libsql::params![now],
+            )
+            .await?;
         Ok(linked)
     }
 
@@ -3706,5 +3753,267 @@ mod tests {
         let kept = db.get_pending_receipt(kept_id).await.unwrap().unwrap();
         assert_eq!(kept.status, "matched");
         assert_eq!(kept.linked_transaction_id, Some(already_txn));
+    }
+
+    #[tokio::test]
+    async fn unknown_payment_email_matches_one_debit_and_save_keeps_it() {
+        let db = test_db().await;
+        let smile = db
+            .create_manual_account("Smile", "current", None)
+            .await
+            .unwrap();
+        let day = ymd_midnight(2026, 12, 2).unwrap();
+        let apple = db
+            .upsert_transaction(
+                smile.id,
+                "paypal-apple",
+                day,
+                "PAYPAL *APPLE.COM/",
+                99,
+                "GBP",
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        db.upsert_transaction(
+            smile.id,
+            "paypal-apple-credit",
+            day,
+            "PAYPAL *APPLE.COM/",
+            99,
+            "GBP",
+            true,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        db.upsert_transaction(
+            smile.id,
+            "paypal-apple-old",
+            day - 40 * 86_400,
+            "PAYPAL *APPLE.COM/",
+            99,
+            "GBP",
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        db.upsert_transaction(
+            smile.id,
+            "paypal-apple-signed",
+            day,
+            "PAYPAL *APPLE.COM/",
+            -99,
+            "GBP",
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let _tie_a = db
+            .upsert_transaction(
+                smile.id,
+                "tie-a",
+                day,
+                "PAYPAL *OTHER/",
+                250,
+                "GBP",
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let _tie_b = db
+            .upsert_transaction(
+                smile.id,
+                "tie-b",
+                day + 86_400,
+                "PAYPAL *OTHER/",
+                250,
+                "GBP",
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let kept_txn = db
+            .upsert_transaction(
+                smile.id,
+                "kept",
+                day,
+                "KEPT",
+                999,
+                "GBP",
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let insert = |amount: i64,
+                      payment: &'static str,
+                      status: &'static str,
+                      linked: Option<i64>,
+                      intake: &'static str| {
+            let db = &db;
+            async move {
+                db.conn
+                    .execute(
+                        "INSERT INTO pending_receipt (
+                            photo_id, extracted_amount, extracted_date, status,
+                            linked_transaction_id, created_at, updated_at,
+                            extracted_supplier, flagged_for_review, account_scope,
+                            payment_kind, source, detail_source, intake_ref, currency
+                         ) VALUES (
+                            NULL, ?1, ?2, ?3, ?4, ?5, ?5, 'Apple', ?6, 'business',
+                            ?7, 'email', 'ocr', ?8, 'GBP'
+                         )",
+                        libsql::params![
+                            amount,
+                            day,
+                            status,
+                            linked,
+                            now,
+                            if status == "matched" { 0_i64 } else { 1 },
+                            payment,
+                            intake,
+                        ],
+                    )
+                    .await
+                    .unwrap();
+                db.conn.last_insert_rowid()
+            }
+        };
+        let email_id = insert(99, "unknown", "unmatched", None, "IN-SYNTH-APPLE").await;
+        let tie_id = insert(250, "unknown", "unmatched", None, "IN-SYNTH-TIE").await;
+        let kept_id = insert(999, "account", "matched", Some(kept_txn), "IN-SYNTH-KEPT").await;
+        let photo_id = {
+            db.conn
+                .execute(
+                    "INSERT INTO pending_receipt (
+                        photo_id, extracted_amount, extracted_date, status,
+                        linked_transaction_id, created_at, updated_at,
+                        extracted_supplier, flagged_for_review, account_scope,
+                        payment_kind, source, detail_source, currency
+                     ) VALUES (
+                        'photo-left-alone', 740, ?1, 'unmatched', NULL, ?2, ?2, 'SHOP', 1,
+                        'personal', 'account', 'immich', 'manual', 'GBP'
+                     )",
+                    libsql::params![day, now],
+                )
+                .await
+                .unwrap();
+            db.conn.last_insert_rowid()
+        };
+
+        let linked = db.link_arrived_account_expenses().await.unwrap();
+        assert_eq!(linked, 1);
+        let email = db.get_pending_receipt(email_id).await.unwrap().unwrap();
+        assert_eq!(email.status, "matched");
+        assert_eq!(email.linked_transaction_id, Some(apple));
+        assert_eq!(email.payment_kind.as_deref(), Some("account"));
+        assert!(!email.flagged_for_review);
+        assert!(!needs_details(
+            email.extracted_amount,
+            email.extracted_date,
+            email.extracted_supplier.as_deref(),
+            email.payment_kind.as_deref(),
+            email.account_scope.as_deref(),
+        ));
+        let tie = db.get_pending_receipt(tie_id).await.unwrap().unwrap();
+        assert_eq!(tie.status, "unmatched");
+        assert_eq!(tie.linked_transaction_id, None);
+        assert_eq!(tie.payment_kind.as_deref(), Some("unknown"));
+        let kept = db.get_pending_receipt(kept_id).await.unwrap().unwrap();
+        assert_eq!(kept.status, "matched");
+        assert_eq!(kept.linked_transaction_id, Some(kept_txn));
+        assert_eq!(kept.payment_kind.as_deref(), Some("account"));
+        let photo = db.get_pending_receipt(photo_id).await.unwrap().unwrap();
+        assert_eq!(photo.status, "unmatched");
+        assert_eq!(photo.linked_transaction_id, None);
+
+        let saved = db
+            .apply_manual_details(
+                email_id,
+                manual(
+                    Some(99),
+                    Some(day),
+                    "Apple",
+                    PaymentKind::Unknown,
+                    AccountScope::Business,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.status, "matched");
+        assert_eq!(saved.linked_transaction_id, Some(apple));
+        assert_eq!(saved.payment_kind.as_deref(), Some("account"));
+
+        db.conn
+            .execute(
+                "UPDATE pending_receipt SET payment_kind = 'unknown' WHERE id = ?1",
+                libsql::params![email_id],
+            )
+            .await
+            .unwrap();
+        let again = db.link_arrived_account_expenses().await.unwrap();
+        assert_eq!(again, 0);
+        let filled = db.get_pending_receipt(email_id).await.unwrap().unwrap();
+        assert_eq!(filled.status, "matched");
+        assert_eq!(filled.linked_transaction_id, Some(apple));
+        assert_eq!(filled.payment_kind.as_deref(), Some("account"));
+        let tie_after = db.get_pending_receipt(tie_id).await.unwrap().unwrap();
+        assert_eq!(tie_after.status, "unmatched");
+        assert_eq!(tie_after.payment_kind.as_deref(), Some("unknown"));
+        let kept_after = db.get_pending_receipt(kept_id).await.unwrap().unwrap();
+        assert_eq!(kept_after.linked_transaction_id, Some(kept_txn));
+        let photo_after = db.get_pending_receipt(photo_id).await.unwrap().unwrap();
+        assert_eq!(photo_after.status, "unmatched");
+        assert_eq!(photo_after.linked_transaction_id, None);
     }
 }
