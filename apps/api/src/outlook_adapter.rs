@@ -77,7 +77,12 @@ pub trait GraphClient {
 pub trait IntakeSink {
     async fn upload(&mut self, holder_task_id: &str, filename: &str, bytes: &[u8]) -> Result<String, String>;
     async fn submit(&mut self, item: &SubmitItem) -> Result<String, String>;
-    async fn save_cursor(&mut self, channel: &AdapterChannel, cursor: &str) -> Result<(), String>;
+    async fn finish_sweep(
+        &mut self,
+        channel: &AdapterChannel,
+        cursor: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<(), String>;
 }
 
 pub fn adapter_enabled_flag(value: Option<&str>) -> bool {
@@ -160,6 +165,60 @@ pub fn backoff(status: u16, retry_after: Option<&str>) -> Option<Duration> {
     Some(Duration::from_secs(secs.min(60)))
 }
 
+pub fn records_health(channel: &AdapterChannel) -> bool {
+    channel.active
+        && channel.contract != "CEN"
+        && channel.channel_type == "business_outlook"
+        && channel.connects_via == "speed_service"
+}
+
+pub fn handling_summary(channel: &AdapterChannel) -> String {
+    format!(
+        "Outlook folder {} swept, receipts saved to Tally and matched or left pending.",
+        channel.endpoint_location.trim()
+    )
+}
+
+/// Short sweep failure text. Mail, amounts, addresses and secrets never go on the channel row.
+pub fn safe_sweep_error(reason: &str) -> String {
+    let flat: String = reason
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = trimmed.to_ascii_lowercase();
+    let long_word = trimmed.split_whitespace().any(|word| word.len() > 48);
+    let amount = trimmed
+        .split(|c: char| !c.is_ascii_digit() && c != '.')
+        .any(|part| {
+            part.contains('.')
+                && part.chars().filter(|c| *c == '.').count() == 1
+                && part.chars().any(|c| c.is_ascii_digit())
+        });
+    let leaked = trimmed.is_empty()
+        || trimmed.len() > 160
+        || long_word
+        || amount
+        || lower.contains('@')
+        || lower.contains("bearer")
+        || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("authorization")
+        || lower.contains("password")
+        || lower.contains("http://")
+        || lower.contains("https://")
+        || lower.contains("eyj");
+    if leaked {
+        "sweep failed".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn sweep_success_stamp() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
 pub async fn run_adapter<G, S>(
     channel: &AdapterChannel,
     graph: &mut G,
@@ -173,6 +232,27 @@ where
     if channel.contract == "CEN" {
         return Err("CEN channel refused".into());
     }
+    match sweep_once(channel, graph, sink, files_dir).await {
+        Ok(report) => Ok(report),
+        Err(reason) => {
+            if records_health(channel) {
+                let _ = sink.finish_sweep(channel, None, Some(&reason)).await;
+            }
+            Err(reason)
+        }
+    }
+}
+
+async fn sweep_once<G, S>(
+    channel: &AdapterChannel,
+    graph: &mut G,
+    sink: &mut S,
+    files_dir: &Path,
+) -> Result<AdapterReport, String>
+where
+    G: GraphClient + Send,
+    S: IntakeSink + Send,
+{
     if !channel.active {
         return Ok(AdapterReport {
             skipped: true,
@@ -253,9 +333,11 @@ where
         break;
     }
     if let Some(cursor) = next_cursor {
-        sink.save_cursor(channel, &cursor).await?;
+        sink.finish_sweep(channel, Some(&cursor), None).await?;
     } else if !cursor_is_resume && submitted == 0 {
         return Err("delta link missing".into());
+    } else {
+        sink.finish_sweep(channel, None, None).await?;
     }
     Ok(AdapterReport {
         skipped: false,
@@ -523,13 +605,13 @@ pub fn refresh_body(client_id: &str, refresh_token: &str) -> String {
 }
 
 pub fn parse_refresh_response(body: &str) -> Result<(String, Option<String>), String> {
-    let value: Value = serde_json::from_str(body).map_err(|_| "mailbox token refresh failed".to_string())?;
+    let value: Value = serde_json::from_str(body).map_err(|_| "mailbox sign-in refresh failed".to_string())?;
     if value.get("error").is_some() {
-        return Err("mailbox token refresh failed".into());
+        return Err("mailbox sign-in refresh failed".into());
     }
     let access = value.get("access_token").and_then(|v| v.as_str()).unwrap_or("");
     if !token_ok(access) {
-        return Err("mailbox token refresh failed".into());
+        return Err("mailbox sign-in refresh failed".into());
     }
     let refresh = value
         .get("refresh_token")
@@ -556,7 +638,7 @@ async fn mailbox_access_token(client: &reqwest::Client) -> Result<String, String
     let refresh = open_refresh_token(&key, &blob)?;
     let body = refresh_body(&client_id, &refresh);
     if body.contains("client_secret") {
-        return Err("mailbox token refresh failed".into());
+        return Err("mailbox sign-in refresh failed".into());
     }
     let response = client
         .post(format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"))
@@ -564,8 +646,8 @@ async fn mailbox_access_token(client: &reqwest::Client) -> Result<String, String
         .body(body)
         .send()
         .await
-        .map_err(|_| "mailbox token refresh failed".to_string())?;
-    let text = response.text().await.map_err(|_| "mailbox token refresh failed".to_string())?;
+        .map_err(|_| "mailbox sign-in refresh failed".to_string())?;
+    let text = response.text().await.map_err(|_| "mailbox sign-in refresh failed".to_string())?;
     let (access, rotated) = parse_refresh_response(&text)?;
     if let Some(next) = rotated {
         if next != refresh {
@@ -587,7 +669,7 @@ pub async fn poll_once() -> AdapterReport {
         Ok(report) => report,
         Err(reason) => AdapterReport {
             skipped: true,
-            reason,
+            reason: safe_sweep_error(&reason),
             submitted: 0,
         },
     }
@@ -595,8 +677,8 @@ pub async fn poll_once() -> AdapterReport {
 
 async fn live_poll() -> Result<AdapterReport, String> {
     let client = crate::intake_consumer::stasis_client()?;
-    let graph_token = mailbox_access_token(&client).await?;
-    let stasis_token = crate::intake_consumer::load_stasis_token().map_err(|_| "stasis token is not configured".to_string())?;
+    let stasis_token = crate::intake_consumer::load_stasis_token()
+        .map_err(|_| "stasis sign-in is not configured".to_string())?;
     let origin = crate::intake_consumer::stasis_origin(
         &std::env::var("STASIS_BASE_URL").unwrap_or_else(|_| crate::intake_consumer::default_origin().to_string()),
     )?;
@@ -612,8 +694,33 @@ async fn live_poll() -> Result<AdapterReport, String> {
     }
     let page: Value = response.json().await.map_err(|_| "channel list failed".to_string())?;
     let rows = page.get("items").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let graph_token = match mailbox_access_token(&client).await {
+        Ok(token) => token,
+        Err(reason) => {
+            for row in &rows {
+                let Ok(channel) = parse_channel(row) else {
+                    continue;
+                };
+                if !records_health(&channel) {
+                    continue;
+                }
+                let mut sink = HttpSink {
+                    client: client.clone(),
+                    origin: origin.to_string(),
+                    token: stasis_token.clone(),
+                };
+                let _ = sink.finish_sweep(&channel, None, Some(&reason)).await;
+            }
+            return Ok(AdapterReport {
+                skipped: false,
+                reason: safe_sweep_error(&reason),
+                submitted: 0,
+            });
+        }
+    };
     let dir = crate::mail_safe::receipt_files_dir();
     let mut submitted = 0;
+    let mut failure: Option<String> = None;
     for row in rows {
         let Ok(channel) = parse_channel(&row) else {
             continue;
@@ -629,12 +736,12 @@ async fn live_poll() -> Result<AdapterReport, String> {
         };
         match run_adapter(&channel, &mut graph, &mut sink, &dir).await {
             Ok(report) => submitted += report.submitted,
-            Err(_) => {}
+            Err(reason) => failure = Some(safe_sweep_error(&reason)),
         }
     }
     Ok(AdapterReport {
         skipped: false,
-        reason: String::new(),
+        reason: failure.unwrap_or_default(),
         submitted,
     })
 }
@@ -737,9 +844,25 @@ impl IntakeSink for HttpSink {
             .ok_or_else(|| "submit failed".to_string())
     }
 
-    async fn save_cursor(&mut self, channel: &AdapterChannel, cursor: &str) -> Result<(), String> {
-        graph_read_url(cursor)?;
-        let mut body = serde_json::json!({ "cursor_state": cursor });
+    async fn finish_sweep(
+        &mut self,
+        channel: &AdapterChannel,
+        cursor: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<(), String> {
+        if let Some(cursor) = cursor {
+            graph_read_url(cursor)?;
+        }
+        let mut body = serde_json::json!({
+            "handling_summary": handling_summary(channel),
+            "last_error": error.map(safe_sweep_error).unwrap_or_default(),
+        });
+        if error.is_none() {
+            body["last_success_at"] = serde_json::json!(sweep_success_stamp());
+        }
+        if let Some(cursor) = cursor {
+            body["cursor_state"] = serde_json::json!(cursor);
+        }
         if let Some(updated) = &channel.updated_at {
             body["updated_at"] = serde_json::json!(updated);
         }
@@ -754,11 +877,11 @@ impl IntakeSink for HttpSink {
             .json(&body)
             .send()
             .await
-            .map_err(|_| "cursor save failed".to_string())?;
+            .map_err(|_| "sweep health save failed".to_string())?;
         if response.status().is_success() {
             Ok(())
         } else {
-            Err("cursor save failed".into())
+            Err("sweep health save failed".into())
         }
     }
 }
@@ -806,6 +929,20 @@ mod tests {
         uploads: Vec<String>,
         items: Vec<SubmitItem>,
         cursor: Option<String>,
+        sweep_ok: bool,
+        sweep_error: Option<String>,
+        summary: Option<String>,
+    }
+
+    fn sink() -> Sink {
+        Sink {
+            uploads: vec![],
+            items: vec![],
+            cursor: None,
+            sweep_ok: false,
+            sweep_error: None,
+            summary: None,
+        }
     }
 
     #[async_trait]
@@ -821,8 +958,26 @@ mod tests {
             self.items.push(item.clone());
             Ok("IN-1".into())
         }
-        async fn save_cursor(&mut self, _channel: &AdapterChannel, cursor: &str) -> Result<(), String> {
-            self.cursor = Some(cursor.to_string());
+        async fn finish_sweep(
+            &mut self,
+            channel: &AdapterChannel,
+            cursor: Option<&str>,
+            error: Option<&str>,
+        ) -> Result<(), String> {
+            self.summary = Some(handling_summary(channel));
+            if let Some(cursor) = cursor {
+                self.cursor = Some(cursor.to_string());
+            }
+            match error {
+                Some(reason) => {
+                    self.sweep_ok = false;
+                    self.sweep_error = Some(safe_sweep_error(reason));
+                }
+                None => {
+                    self.sweep_ok = true;
+                    self.sweep_error = None;
+                }
+            }
             Ok(())
         }
     }
@@ -872,11 +1027,13 @@ MIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nCafe North\r\nTotal 12.40\r
             calls: vec![],
             replies: Mutex::new(vec![]),
         };
-        let mut sink = Sink { uploads: vec![], items: vec![], cursor: None };
+        let mut sink = sink();
         let report = run_adapter(&channel(false), &mut graph, &mut sink, &dir).await.unwrap();
         assert!(report.skipped);
         assert!(graph.calls.is_empty());
         assert!(sink.items.is_empty());
+        assert!(!sink.sweep_ok);
+        assert!(sink.summary.is_none());
     }
 
     #[tokio::test]
@@ -895,7 +1052,7 @@ MIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nCafe North\r\nTotal 12.40\r
                 reply(200, None, folders),
             ]),
         };
-        let mut sink = Sink { uploads: vec![], items: vec![], cursor: None };
+        let mut sink = sink();
         let report = run_adapter(&channel(true), &mut graph, &mut sink, &dir).await.unwrap();
         assert_eq!(report.submitted, 1);
         assert!(graph.calls.iter().all(|(_, prefer)| prefer == GRAPH_PREFER));
@@ -911,6 +1068,12 @@ MIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nCafe North\r\nTotal 12.40\r
         assert_eq!(
             sink.cursor.as_deref(),
             Some("https://graph.microsoft.com/v1.0/me/mailFolders/FOLDER1/messages/delta?$deltatoken=opaque-cursor")
+        );
+        assert!(sink.sweep_ok);
+        assert!(sink.sweep_error.is_none());
+        assert_eq!(
+            sink.summary.as_deref(),
+            Some("Outlook folder Inbox/Tally receipts swept, receipts saved to Tally and matched or left pending.")
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -930,7 +1093,7 @@ MIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nCafe North\r\nTotal 12.40\r
                 reply(200, None, folders),
             ]),
         };
-        let mut sink = Sink { uploads: vec![], items: vec![], cursor: None };
+        let mut sink = sink();
         let report = run_adapter(&channel(true), &mut graph, &mut sink, &dir).await.unwrap();
         assert_eq!(report.submitted, 1);
         assert!(sink.uploads.is_empty());
@@ -938,7 +1101,39 @@ MIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nCafe North\r\nTotal 12.40\r
         assert!(sink.items[0].original_task_file.is_none());
         let hash = sha256_hex(&mime);
         assert!(dir.join(&hash).is_file());
+        assert!(sink.sweep_ok);
+        assert!(sink.sweep_error.is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn failed_sweep_records_a_short_error_and_clears_nothing_secret() {
+        let dir = std::env::temp_dir();
+        let folders = br#"{"value":[]}"#;
+        let mut graph = Script {
+            calls: vec![],
+            replies: Mutex::new(vec![reply(200, None, folders)]),
+        };
+        let mut sink = sink();
+        let err = run_adapter(&channel(true), &mut graph, &mut sink, &dir).await.unwrap_err();
+        assert_eq!(err, "folder was not found");
+        assert!(sink.cursor.is_none());
+        assert!(!sink.sweep_ok);
+        assert_eq!(sink.sweep_error.as_deref(), Some("folder was not found"));
+        assert_eq!(
+            sink.summary.as_deref(),
+            Some("Outlook folder Inbox/Tally receipts swept, receipts saved to Tally and matched or left pending.")
+        );
+    }
+
+    #[test]
+    fn sweep_error_drops_mail_amounts_and_secrets() {
+        assert_eq!(safe_sweep_error("folder was not found"), "folder was not found");
+        assert_eq!(safe_sweep_error("mailbox sign-in refresh failed"), "mailbox sign-in refresh failed");
+        assert_eq!(safe_sweep_error("from cafe@example.test total 12.40"), "sweep failed");
+        assert_eq!(safe_sweep_error("Bearer opaque-token"), "sweep failed");
+        assert_eq!(safe_sweep_error("https://graph.microsoft.com/v1.0/me/messages/AAMk"), "sweep failed");
+        assert_eq!(safe_sweep_error(""), "sweep failed");
     }
 
     #[tokio::test]
@@ -947,10 +1142,12 @@ MIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nCafe North\r\nTotal 12.40\r
         row.contract = "CEN".into();
         let dir = std::env::temp_dir();
         let mut graph = Script { calls: vec![], replies: Mutex::new(vec![]) };
-        let mut sink = Sink { uploads: vec![], items: vec![], cursor: None };
+        let mut sink = sink();
         let err = run_adapter(&row, &mut graph, &mut sink, &dir).await.unwrap_err();
         assert_eq!(err, "CEN channel refused");
         assert!(graph.calls.is_empty());
+        assert!(!sink.sweep_ok);
+        assert!(sink.summary.is_none());
     }
 
     #[test]

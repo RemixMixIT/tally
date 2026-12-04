@@ -111,7 +111,7 @@ pub async fn start_scheduler(state: Arc<AppState>) -> Result<JobScheduler> {
         let adapter_job = Job::new_async(adapter_cron.as_str(), move |_uuid, _l| {
             Box::pin(async move {
                 let report = crate::outlook_adapter::poll_once().await;
-                info!(skipped = report.skipped, reason = %report.reason, "outlook adapter poll");
+                info!(skipped = report.skipped, reason = %report.reason, submitted = report.submitted, "outlook adapter poll");
             })
         })?;
         sched.add(adapter_job).await?;
@@ -162,6 +162,10 @@ pub async fn start_scheduler(state: Arc<AppState>) -> Result<JobScheduler> {
             if let Err(e) = crate::receipt::poll_immich(&startup_state.db).await {
                 error!("startup immich receipt poll failed: {e:#}");
             }
+        }
+        if crate::outlook_adapter::adapter_enabled() {
+            let report = crate::outlook_adapter::poll_once().await;
+            info!(skipped = report.skipped, reason = %report.reason, submitted = report.submitted, "startup outlook adapter poll");
         }
         if let Err(e) = startup_state.db.link_arrived_account_expenses().await {
             error!("startup pending receipt match failed: {e:#}");
