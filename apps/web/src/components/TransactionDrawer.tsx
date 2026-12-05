@@ -11,7 +11,8 @@ import {
   Tag,
   X,
 } from "lucide-react";
-import { ClaimFlagToggles } from "@/components/ClaimFlagToggles";
+import { PurposeChoice } from "@/components/PurposeChoice";
+import { payingSideOfAccount } from "@/lib/claims";
 import { TransferAwareCategorySelect } from "@/components/TransferAwareCategorySelect";
 import { TransferPairMenu } from "@/components/TransferPairMenu";
 import { api } from "@/lib/api";
@@ -35,7 +36,7 @@ export function TransactionDrawer({
   onClose,
   onSetCategory,
   onSetNotes,
-  onSetClaimFlags,
+  onSetPurpose,
 }: {
   txn: Transaction;
   account: Account | null;
@@ -46,7 +47,7 @@ export function TransactionDrawer({
   onClose: () => void;
   onSetCategory: (id: number | null) => void;
   onSetNotes: (notes: string | null) => void;
-  onSetClaimFlags: (flags: string[]) => void;
+  onSetPurpose: (purpose: string | null) => void;
 }) {
   const qc = useQueryClient();
   const [notesDraft, setNotesDraft] = useState(txn.notes ?? "");
@@ -319,9 +320,11 @@ export function TransactionDrawer({
               )}
             </DrawerRow>
             <DrawerRow icon={<Flag className="size-4" />} label="Claim">
-              <ClaimFlagToggles
-                flags={live.claim_flags ?? []}
-                onChange={onSetClaimFlags}
+              <PurposeChoice
+                name={`txn-purpose-${live.id}`}
+                purpose={live.purpose ?? null}
+                paying={payingSideOfAccount(account)}
+                onChange={onSetPurpose}
               />
             </DrawerRow>
             <DrawerRow icon={<StickyNote className="size-4" />} label="Notes">

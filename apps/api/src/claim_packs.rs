@@ -316,17 +316,32 @@ pub async fn load_sources(db: &Db) -> Result<Vec<ClaimSource>> {
                     t.receipt_photo_id,
                     t.claim_flags,
                     t.claim_pack_id,
-                    t.claim_pack_id_2
+                    t.claim_pack_id_2,
+                    t.purpose,
+                    a.account_type,
+                    a.display_name,
+                    a.custom_display_name
              FROM transactions t
              LEFT JOIN categories c ON c.id = t.category_id
-             WHERE t.claim_flags IS NOT NULL
-               AND trim(t.claim_flags) NOT IN ('', '[]')
+             JOIN accounts a ON a.id = t.account_id
+             WHERE (t.purpose IS NOT NULL AND trim(t.purpose) != '')
+                OR (t.claim_flags IS NOT NULL AND trim(t.claim_flags) NOT IN ('', '[]'))
              ORDER BY t.timestamp, t.id",
             (),
         )
         .await?;
     while let Some(row) = rows.next().await? {
-        let flags = claims::parse_stored(row.get::<Option<String>>(6)?.as_deref());
+        let stored = claims::parse_stored(row.get::<Option<String>>(6)?.as_deref());
+        let purpose: Option<String> = row.get(9)?;
+        let account_type: Option<String> = row.get(10)?;
+        let display_name: String = row.get(11)?;
+        let custom: Option<String> = row.get(12)?;
+        let paying = claims::paying_side_of_account(
+            account_type.as_deref(),
+            &display_name,
+            custom.as_deref(),
+        );
+        let flags = claims::purpose_pack_flags(purpose.as_deref(), paying).unwrap_or(stored);
         if !flags
             .iter()
             .any(|flag| flag == REMIXMIX || claims::is_client_flag(flag))
@@ -362,17 +377,45 @@ pub async fn load_sources(db: &Db) -> Result<Vec<ClaimSource>> {
     let sql = format!(
         "SELECT p.id, COALESCE(p.extracted_amount, 0), p.extracted_date, {supplier_sql},
                 p.photo_id, p.claim_flags, COALESCE(c.name, ''), p.primary_file_id, p.source,
-                p.linked_transaction_id, p.claim_pack_id, p.claim_pack_id_2
+                p.linked_transaction_id, p.claim_pack_id, p.claim_pack_id_2,
+                p.purpose, p.payment_kind, p.account_scope,
+                a.account_type, a.display_name, a.custom_display_name
          FROM pending_receipt p
          LEFT JOIN categories c ON c.id = p.category_id
-         WHERE p.claim_flags IS NOT NULL
-           AND trim(p.claim_flags) NOT IN ('', '[]')
+         LEFT JOIN transactions t ON t.id = p.linked_transaction_id
+         LEFT JOIN accounts a ON a.id = t.account_id
+         WHERE ((p.purpose IS NOT NULL AND trim(p.purpose) != '')
+             OR (p.claim_flags IS NOT NULL AND trim(p.claim_flags) NOT IN ('', '[]')))
            {void_sql}
          ORDER BY p.id"
     );
     let mut rows = db.conn.query(&sql, ()).await?;
     while let Some(row) = rows.next().await? {
-        let flags = claims::parse_stored(row.get::<Option<String>>(5)?.as_deref());
+        let stored = claims::parse_stored(row.get::<Option<String>>(5)?.as_deref());
+        let purpose: Option<String> = row.get(12)?;
+        let payment_kind: Option<String> = row.get(13)?;
+        let account_scope: Option<String> = row.get(14)?;
+        let account_type: Option<String> = row.get(15)?;
+        let display_name: Option<String> = row.get(16)?;
+        let custom: Option<String> = row.get(17)?;
+        let linked_transaction_id: Option<i64> = row.get(9)?;
+        let paying = if linked_transaction_id.is_some() && display_name.is_some() {
+            claims::paying_side_of_account(
+                account_type.as_deref(),
+                display_name.as_deref().unwrap_or(""),
+                custom.as_deref(),
+            )
+        } else if linked_transaction_id.is_some() {
+            claims::PayingSide::Unknown
+        } else {
+            claims::paying_side_of_receipt(
+                false,
+                None,
+                payment_kind.as_deref(),
+                account_scope.as_deref(),
+            )
+        };
+        let flags = claims::purpose_pack_flags(purpose.as_deref(), paying).unwrap_or(stored);
         if !flags
             .iter()
             .any(|flag| flag == REMIXMIX || claims::is_client_flag(flag))
@@ -382,7 +425,6 @@ pub async fn load_sources(db: &Db) -> Result<Vec<ClaimSource>> {
         let photo: Option<String> = row.get(4)?;
         let file_id: Option<i64> = row.get(7)?;
         let source: Option<String> = row.get(8)?;
-        let linked_transaction_id: Option<i64> = row.get(9)?;
         sources.push(ClaimSource {
             kind: "pending_receipt".into(),
             id: row.get(0)?,
@@ -926,5 +968,118 @@ mod tests {
         assert_eq!(saved.len(), 2);
         assert_eq!(saved[0].id, set.packs[0].id);
         assert_eq!(saved[1].party, CLIENT);
+    }
+
+    async fn set_purpose(db: &Db, table: &str, id: i64, purpose: &str) {
+        db.conn
+            .execute(
+                &format!("UPDATE {table} SET purpose = ?1 WHERE id = ?2"),
+                libsql::params![purpose, id],
+            )
+            .await
+            .unwrap();
+    }
+
+    fn pack_lines(set: &PackSet, party: &str) -> Vec<i64> {
+        set.packs
+            .iter()
+            .filter(|pack| pack.party == party)
+            .flat_map(|pack| pack.lines.iter().map(|line| line.source_id))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn purpose_and_paying_account_choose_the_packs() {
+        let db = test_db().await;
+        let personal = db
+            .create_manual_account("Smile", "current", None)
+            .await
+            .unwrap();
+        let business = db
+            .create_manual_account("Tide", "business_current", None)
+            .await
+            .unwrap();
+        let named = db
+            .create_manual_account("Capital on Tap", "TRANSACTION", None)
+            .await
+            .unwrap();
+        let day = 1_700_000_000_i64;
+        let mut ids = Vec::new();
+        for (account, pid) in [
+            (personal.id, "p-personal"),
+            (business.id, "b-personal"),
+            (business.id, "b-remix"),
+            (personal.id, "p-remix"),
+            (personal.id, "p-client"),
+            (named.id, "c-client"),
+        ] {
+            let id = db
+                .upsert_transaction(
+                    account, pid, day, pid, 1000, "GBP", false, false, None, None, None, None,
+                    None, None,
+                )
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        for (id, purpose) in [
+            (ids[0], "Personal"),
+            (ids[1], "Personal"),
+            (ids[2], "RemixMix"),
+            (ids[3], "RemixMix"),
+            (ids[4], "Cencora"),
+            (ids[5], "Cencora"),
+        ] {
+            set_purpose(&db, "transactions", id, purpose).await;
+        }
+        let waiting = db
+            .insert_pending_receipt("photo-wait", Some(700), Some(day), "unmatched")
+            .await
+            .unwrap();
+        db.conn
+            .execute(
+                "UPDATE pending_receipt
+                 SET purpose = 'Cencora', payment_kind = 'unknown'
+                 WHERE id = ?1",
+                libsql::params![waiting],
+            )
+            .await
+            .unwrap();
+
+        let set = generate(&db, day).await.unwrap();
+        assert_eq!(pack_lines(&set, REMIXMIX), vec![ids[3], ids[4]]);
+        assert_eq!(pack_lines(&set, CLIENT), vec![ids[4], ids[5]]);
+        assert!(!set.packs.iter().any(|pack| {
+            pack.lines.iter().any(|line| line.source_id == waiting || line.source_id == ids[0] || line.source_id == ids[1] || line.source_id == ids[2])
+        }));
+        let dual_lines = set
+            .packs
+            .iter()
+            .flat_map(|pack| pack.lines.iter())
+            .filter(|line| line.source_id == ids[4])
+            .count();
+        assert_eq!(dual_lines, 2);
+        assert_eq!(set.source_total_cents(), 1000 + 1000 + 1000);
+
+        db.conn
+            .execute(
+                "UPDATE transactions SET account_id = ?1 WHERE id = ?2",
+                libsql::params![business.id, ids[3]],
+            )
+            .await
+            .unwrap();
+        db.conn
+            .execute(
+                "UPDATE transactions SET account_id = ?1 WHERE id = ?2",
+                libsql::params![personal.id, ids[5]],
+            )
+            .await
+            .unwrap();
+        let again = generate(&db, day + 1).await.unwrap();
+        assert_eq!(pack_lines(&again, REMIXMIX), vec![ids[4], ids[5]]);
+        assert_eq!(pack_lines(&again, CLIENT), vec![ids[4], ids[5]]);
+        assert!(!again.packs.iter().any(|pack| {
+            pack.lines.iter().any(|line| line.source_id == ids[3])
+        }));
     }
 }

@@ -148,6 +148,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "claim_choice",
         sql: include_str!("../migrations/0026_claim_choice.sql"),
     },
+    Migration {
+        version: 27,
+        name: "purpose",
+        sql: include_str!("../migrations/0027_purpose.sql"),
+    },
 ];
 
 #[cfg(test)]
@@ -165,6 +170,8 @@ const MANUAL_DETAILS_DOWN_SQL: &str =
 const PRE_V1_DOWN_SQL: &str = include_str!("../migrations/down/0025_pre_v1_data_model.sql");
 #[cfg(test)]
 const CLAIM_CHOICE_DOWN_SQL: &str = include_str!("../migrations/down/0026_claim_choice.sql");
+#[cfg(test)]
+const PURPOSE_DOWN_SQL: &str = include_str!("../migrations/down/0027_purpose.sql");
 
 const LEDGER_DDL: &str = "CREATE TABLE IF NOT EXISTS _sqlx_migrations (
     version BIGINT PRIMARY KEY,
@@ -289,7 +296,7 @@ mod tests {
     async fn fresh_db_applies_all_migrations() {
         let conn = mem().await;
         run(&conn).await.unwrap();
-        assert_eq!(applied_versions(&conn).await, (1..=26).collect::<Vec<_>>());
+        assert_eq!(applied_versions(&conn).await, (1..=27).collect::<Vec<_>>());
         // The real migration SQL produced real tables under libsql (dialect smoke check).
         assert!(app_table_count(&conn).await > 0);
         assert!(table_exists(&conn, "pending_receipt").await);
@@ -320,6 +327,9 @@ mod tests {
         assert!(column_exists(&conn, "claim_pack", "kind").await);
         assert!(column_exists(&conn, "claim_pack", "status").await);
         assert!(!column_exists(&conn, "pending_receipt", "intake_source").await);
+        assert!(column_exists(&conn, "pending_receipt", "purpose").await);
+        assert!(column_exists(&conn, "transactions", "purpose").await);
+        assert!(column_exists(&conn, "transactions", "claim_flags").await);
     }
 
     #[tokio::test]
@@ -327,7 +337,7 @@ mod tests {
         let conn = mem().await;
         run(&conn).await.unwrap();
         run(&conn).await.unwrap(); // second run must be a no-op, not an error
-        assert_eq!(applied_versions(&conn).await, (1..=26).collect::<Vec<_>>());
+        assert_eq!(applied_versions(&conn).await, (1..=27).collect::<Vec<_>>());
     }
 
     #[tokio::test]
@@ -335,8 +345,9 @@ mod tests {
         let conn = mem().await;
         run(&conn).await.unwrap();
         let before = app_table_count(&conn).await;
-        // 0025 adds claim_client and receipt_file. Take it off first, then 0024, 0023,
-        // 0022, and 0021, which sit on pending_receipt, before Package B.
+        // 0027 adds purpose. 0025 adds claim_client and receipt_file. Take those off
+        // first, then 0024, 0023, 0022, and 0021, which sit on pending_receipt, before Package B.
+        conn.execute_batch(PURPOSE_DOWN_SQL).await.unwrap();
         conn.execute_batch(CLAIM_CHOICE_DOWN_SQL).await.unwrap();
         conn.execute_batch(PRE_V1_DOWN_SQL).await.unwrap();
         conn.execute_batch(MANUAL_DETAILS_DOWN_SQL).await.unwrap();
@@ -366,14 +377,15 @@ mod tests {
         assert!(column_exists(&conn, "pending_receipt", "claim_flags").await);
         assert!(table_exists(&conn, "receipt_asset_seen").await);
         assert!(table_exists(&conn, "claim_pack").await);
-        assert_eq!(applied_versions(&conn).await, (1..=26).collect::<Vec<_>>());
+        assert_eq!(applied_versions(&conn).await, (1..=27).collect::<Vec<_>>());
     }
 
     #[tokio::test]
     async fn claim_flags_down_removes_only_the_pending_column() {
         let conn = mem().await;
         run(&conn).await.unwrap();
-        // 0025, 0024, 0023 and 0022 also alter pending_receipt; take them off first so version 21 can re-apply alone.
+        // 0027, 0025, 0024, 0023 and 0022 also alter pending_receipt; take them off first so version 21 can re-apply alone.
+        conn.execute_batch(PURPOSE_DOWN_SQL).await.unwrap();
         conn.execute_batch(CLAIM_CHOICE_DOWN_SQL).await.unwrap();
         conn.execute_batch(PRE_V1_DOWN_SQL).await.unwrap();
         conn.execute_batch(MANUAL_DETAILS_DOWN_SQL).await.unwrap();
@@ -387,13 +399,14 @@ mod tests {
         assert_eq!(applied_versions(&conn).await, (1..=20).collect::<Vec<_>>());
         run(&conn).await.unwrap();
         assert!(column_exists(&conn, "pending_receipt", "claim_flags").await);
-        assert_eq!(applied_versions(&conn).await, (1..=26).collect::<Vec<_>>());
+        assert_eq!(applied_versions(&conn).await, (1..=27).collect::<Vec<_>>());
     }
 
     #[tokio::test]
     async fn package_c_down_removes_seen_set_and_keeps_pending_receipt() {
         let conn = mem().await;
         run(&conn).await.unwrap();
+        conn.execute_batch(PURPOSE_DOWN_SQL).await.unwrap();
         conn.execute_batch(CLAIM_CHOICE_DOWN_SQL).await.unwrap();
         conn.execute_batch(PRE_V1_DOWN_SQL).await.unwrap();
         conn.execute_batch(MANUAL_DETAILS_DOWN_SQL).await.unwrap();
@@ -409,7 +422,7 @@ mod tests {
         assert!(table_exists(&conn, "receipt_asset_seen").await);
         assert!(column_exists(&conn, "pending_receipt", "extracted_supplier").await);
         assert!(table_exists(&conn, "claim_pack").await);
-        assert_eq!(applied_versions(&conn).await, (1..=26).collect::<Vec<_>>());
+        assert_eq!(applied_versions(&conn).await, (1..=27).collect::<Vec<_>>());
     }
 
     #[tokio::test]
@@ -420,7 +433,7 @@ mod tests {
         // and a re-running one would build tables. We assert no app table was created.
         let conn = mem().await;
         conn.execute_batch(LEDGER_DDL).await.unwrap();
-        for v in 1..=26i64 {
+        for v in 1..=27i64 {
             conn.execute(
                 "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
                  VALUES (?1, 'x', 1, ?2, 0)",
@@ -441,6 +454,7 @@ mod tests {
     async fn manual_details_down_removes_only_the_new_columns() {
         let conn = mem().await;
         run(&conn).await.unwrap();
+        conn.execute_batch(PURPOSE_DOWN_SQL).await.unwrap();
         conn.execute_batch(CLAIM_CHOICE_DOWN_SQL).await.unwrap();
         conn.execute_batch(PRE_V1_DOWN_SQL).await.unwrap();
         conn.execute_batch(MANUAL_DETAILS_DOWN_SQL).await.unwrap();
@@ -452,7 +466,7 @@ mod tests {
         run(&conn).await.unwrap();
         assert!(column_exists(&conn, "pending_receipt", "ocr_text").await);
         assert!(column_exists(&conn, "pending_receipt", "detail_source").await);
-        assert_eq!(applied_versions(&conn).await, (1..=26).collect::<Vec<_>>());
+        assert_eq!(applied_versions(&conn).await, (1..=27).collect::<Vec<_>>());
     }
 
     #[tokio::test]
@@ -520,6 +534,7 @@ mod tests {
         assert_eq!(kind, "standard");
         assert_eq!(status, "final");
 
+        conn.execute_batch(PURPOSE_DOWN_SQL).await.unwrap();
         conn.execute_batch(CLAIM_CHOICE_DOWN_SQL).await.unwrap();
         assert!(
             conn.execute_batch(PRE_V1_DOWN_SQL).await.is_err(),
@@ -578,6 +593,7 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(party, "Client-X");
+        conn.execute_batch(PURPOSE_DOWN_SQL).await.unwrap();
         assert!(
             conn.execute_batch(CLAIM_CHOICE_DOWN_SQL).await.is_err(),
             "down must refuse while a Cencora pack exists"
@@ -609,5 +625,175 @@ mod tests {
             "Cencora is not a party after the down script"
         );
         assert_eq!(applied_versions(&conn).await, (1..=25).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn purpose_migration_maps_ticks_and_keeps_them() {
+        let conn = mem().await;
+        conn.execute_batch(LEDGER_DDL).await.unwrap();
+        conn.execute(
+            "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+             VALUES (27, 'purpose', 1, ?1, 0)",
+            libsql::params![Vec::<u8>::new()],
+        )
+        .await
+        .unwrap();
+        run(&conn).await.unwrap();
+        conn.execute("DELETE FROM _sqlx_migrations WHERE version = 27", ())
+            .await
+            .unwrap();
+        conn.execute(
+            "INSERT INTO accounts (
+                consent_id, truelayer_id, kind, display_name, currency, enabled, created_at, updated_at
+             ) VALUES (NULL, 'manual:purpose', 'account', 'Smile', 'GBP', 1, 1, 1)",
+            (),
+        )
+        .await
+        .unwrap();
+        for (pid, flags) in [
+            ("t-not", "[\"Not claiming\"]"),
+            ("t-remix", "[\"RemixMix\"]"),
+            ("t-both", "[\"RemixMix\",\"Cencora\"]"),
+            ("t-legacy", "[\"Client-X\"]"),
+            ("t-empty", "[]"),
+        ] {
+            conn.execute(
+                "INSERT INTO transactions (
+                    account_id, provider_txn_id, timestamp, description, amount_cents, currency,
+                    is_credit, is_pending, created_at, updated_at, claim_flags
+                 ) VALUES (1, ?1, 1, 'SHOP', 100, 'GBP', 0, 0, 1, 1, ?2)",
+                libsql::params![pid, flags],
+            )
+            .await
+            .unwrap();
+        }
+        for (photo, flags) in [
+            ("r-not", "[\"Not claiming\"]"),
+            ("r-remix", "[\"RemixMix\"]"),
+            ("r-client", "[\"Cencora\"]"),
+        ] {
+            conn.execute(
+                "INSERT INTO pending_receipt (
+                    photo_id, status, created_at, updated_at, claim_flags
+                 ) VALUES (?1, 'unmatched', 1, 1, ?2)",
+                libsql::params![photo, flags],
+            )
+            .await
+            .unwrap();
+        }
+        let receipts_before: i64 = {
+            let mut rows = conn
+                .query("SELECT count(*) FROM pending_receipt", ())
+                .await
+                .unwrap();
+            rows.next().await.unwrap().unwrap().get(0).unwrap()
+        };
+        let txns_before: i64 = {
+            let mut rows = conn
+                .query("SELECT count(*) FROM transactions", ())
+                .await
+                .unwrap();
+            rows.next().await.unwrap().unwrap().get(0).unwrap()
+        };
+        let accounts_before: i64 = {
+            let mut rows = conn
+                .query("SELECT count(*) FROM accounts", ())
+                .await
+                .unwrap();
+            rows.next().await.unwrap().unwrap().get(0).unwrap()
+        };
+        run(&conn).await.unwrap();
+        assert!(column_exists(&conn, "transactions", "claim_flags").await);
+        assert!(column_exists(&conn, "pending_receipt", "claim_flags").await);
+
+        async fn purpose_of(conn: &Connection, sql: &str, key: &str) -> (Option<String>, String) {
+            let mut rows = conn.query(sql, libsql::params![key]).await.unwrap();
+            let row = rows.next().await.unwrap().unwrap();
+            (row.get(0).unwrap(), row.get(1).unwrap())
+        }
+        let cases = [
+            (
+                "SELECT purpose, claim_flags FROM transactions WHERE provider_txn_id = ?1",
+                "t-not",
+                Some("Personal"),
+                "[\"Not claiming\"]",
+            ),
+            (
+                "SELECT purpose, claim_flags FROM transactions WHERE provider_txn_id = ?1",
+                "t-remix",
+                Some("RemixMix"),
+                "[\"RemixMix\"]",
+            ),
+            (
+                "SELECT purpose, claim_flags FROM transactions WHERE provider_txn_id = ?1",
+                "t-both",
+                Some("Cencora"),
+                "[\"RemixMix\",\"Cencora\"]",
+            ),
+            (
+                "SELECT purpose, claim_flags FROM transactions WHERE provider_txn_id = ?1",
+                "t-legacy",
+                Some("Cencora"),
+                "[\"Client-X\"]",
+            ),
+            (
+                "SELECT purpose, claim_flags FROM transactions WHERE provider_txn_id = ?1",
+                "t-empty",
+                None,
+                "[]",
+            ),
+            (
+                "SELECT purpose, claim_flags FROM pending_receipt WHERE photo_id = ?1",
+                "r-not",
+                Some("Personal"),
+                "[\"Not claiming\"]",
+            ),
+            (
+                "SELECT purpose, claim_flags FROM pending_receipt WHERE photo_id = ?1",
+                "r-remix",
+                Some("RemixMix"),
+                "[\"RemixMix\"]",
+            ),
+            (
+                "SELECT purpose, claim_flags FROM pending_receipt WHERE photo_id = ?1",
+                "r-client",
+                Some("Cencora"),
+                "[\"Cencora\"]",
+            ),
+        ];
+        for (sql, key, want_purpose, want_flags) in cases {
+            let (purpose, flags) = purpose_of(&conn, sql, key).await;
+            assert_eq!(purpose.as_deref(), want_purpose, "{key}");
+            assert_eq!(flags, want_flags, "{key}");
+        }
+        let receipts_after: i64 = {
+            let mut rows = conn
+                .query("SELECT count(*) FROM pending_receipt", ())
+                .await
+                .unwrap();
+            rows.next().await.unwrap().unwrap().get(0).unwrap()
+        };
+        let txns_after: i64 = {
+            let mut rows = conn
+                .query("SELECT count(*) FROM transactions", ())
+                .await
+                .unwrap();
+            rows.next().await.unwrap().unwrap().get(0).unwrap()
+        };
+        let accounts_after: i64 = {
+            let mut rows = conn
+                .query("SELECT count(*) FROM accounts", ())
+                .await
+                .unwrap();
+            rows.next().await.unwrap().unwrap().get(0).unwrap()
+        };
+        assert_eq!(receipts_before, receipts_after);
+        assert_eq!(txns_before, txns_after);
+        assert_eq!(accounts_before, accounts_after);
+        conn.execute_batch(PURPOSE_DOWN_SQL).await.unwrap();
+        assert!(!column_exists(&conn, "pending_receipt", "purpose").await);
+        assert!(!column_exists(&conn, "transactions", "purpose").await);
+        assert!(column_exists(&conn, "transactions", "claim_flags").await);
+        assert!(column_exists(&conn, "pending_receipt", "claim_flags").await);
     }
 }

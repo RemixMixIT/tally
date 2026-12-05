@@ -23,8 +23,8 @@ pub struct ListQuery {
     pub needs_details: Option<String>,
 }
 
-pub fn receipt_json(r: &PendingReceipt) -> Value {
-    receipt_json_with(r, None, false, &[])
+pub fn receipt_json(r: &PendingReceipt, linked_is_business: Option<bool>) -> Value {
+    receipt_json_with(r, None, false, &[], linked_is_business)
 }
 
 pub fn receipt_json_with(
@@ -32,7 +32,15 @@ pub fn receipt_json_with(
     client_name: Option<&str>,
     on_final_pack: bool,
     files: &[Value],
+    linked_is_business: Option<bool>,
 ) -> Value {
+    let paying = claims::paying_side_of_receipt(
+        r.linked_transaction_id.is_some(),
+        linked_is_business,
+        r.payment_kind.as_deref(),
+        r.account_scope.as_deref(),
+    );
+    let derived = claims::derive_claim(claims::parse_purpose(r.purpose.as_deref()), paying);
     let needs_details = if r.source.as_deref() == Some("manual") {
         receipt::manual_expense_needs_details(
             r.extracted_amount,
@@ -83,6 +91,13 @@ pub fn receipt_json_with(
         "needs_details": needs_details,
         "claim_flags": r.claim_flags,
         "dual": is_dual(&r.claim_flags),
+        "purpose": claims::parse_purpose(r.purpose.as_deref()).map(|purpose| match purpose {
+            claims::Purpose::Personal => claims::PURPOSE_PERSONAL,
+            claims::Purpose::RemixMix => claims::PURPOSE_REMIX,
+            claims::Purpose::Cencora => claims::PURPOSE_CENCORA,
+        }),
+        "paying": paying.as_str(),
+        "claim_summary": derived.summary,
         "created_at": r.created_at,
         "updated_at": r.updated_at,
     })
@@ -93,6 +108,7 @@ pub async fn list(
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let rows = state.db.list_pending_receipts().await.map_err(internal)?;
+    let linked = claims::linked_business_map(&state.db).await.map_err(internal)?;
     let files = crate::intake_consumer::receipt_files(&state.db).await.map_err(internal)?;
     let names = state.db.claim_client_names().await.map_err(internal)?;
     let locked = state.db.final_pack_pending_ids().await.map_err(internal)?;
@@ -129,7 +145,13 @@ pub async fn list(
                 .filter(|f| f.get("pending_receipt_id").and_then(|v| v.as_i64()) == Some(r.id))
                 .cloned()
                 .collect();
-            receipt_json_with(r, client_name, locked.contains(&r.id), &own)
+            receipt_json_with(
+                r,
+                client_name,
+                locked.contains(&r.id),
+                &own,
+                linked.get(&r.id).copied(),
+            )
         })
         .collect();
     Ok(Json(json!({ "pending_receipts": pending_receipts })))
@@ -137,7 +159,14 @@ pub async fn list(
 
 #[derive(Debug, Deserialize)]
 pub struct PatchBody {
-    pub claim_flags: Vec<String>,
+    /// Present replaces the stored B22 ticks. Omitted leaves them.
+    #[serde(default)]
+    pub claim_flags: Option<Vec<String>>,
+    /// Stored when `set_purpose` is true. Null or blank clears it.
+    #[serde(default)]
+    pub purpose: Option<String>,
+    #[serde(default)]
+    pub set_purpose: bool,
 }
 
 pub async fn patch(
@@ -154,15 +183,35 @@ pub async fn patch(
     if existing.voided_at.is_some() {
         return Err((StatusCode::NOT_FOUND, "pending receipt not found".into()));
     }
-    let stored = claims::normalize_claim_flags(&body.claim_flags)
-        .map_err(|m| (StatusCode::BAD_REQUEST, m))?;
-    let updated = state
-        .db
-        .update_pending_receipt_claim_flags(id, stored.as_deref())
-        .await
-        .map_err(internal)?;
-    if !updated {
-        return Err((StatusCode::NOT_FOUND, "pending receipt not found".into()));
+    if body.set_purpose {
+        let stored = claims::normalize_purpose(body.purpose.as_deref())
+            .map_err(|m| (StatusCode::BAD_REQUEST, m))?;
+        let updated = state
+            .db
+            .update_pending_receipt_purpose(id, stored.as_deref())
+            .await
+            .map_err(internal)?;
+        if !updated {
+            return Err((StatusCode::NOT_FOUND, "pending receipt not found".into()));
+        }
+    }
+    if let Some(flags) = body.claim_flags.as_ref() {
+        let stored = claims::normalize_claim_flags(&flags)
+            .map_err(|m| (StatusCode::BAD_REQUEST, m))?;
+        let updated = state
+            .db
+            .update_pending_receipt_claim_flags(id, stored.as_deref())
+            .await
+            .map_err(internal)?;
+        if !updated {
+            return Err((StatusCode::NOT_FOUND, "pending receipt not found".into()));
+        }
+    }
+    if !body.set_purpose && body.claim_flags.is_none() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "send a purpose or claim flags".into(),
+        ));
     }
     let row = state
         .db
@@ -170,7 +219,12 @@ pub async fn patch(
         .await
         .map_err(internal)?
         .ok_or((StatusCode::NOT_FOUND, "pending receipt not found".into()))?;
-    Ok(Json(json!({ "pending_receipt": receipt_json(&row) })))
+    let linked = claims::linked_business_map(&state.db)
+        .await
+        .map_err(internal)?;
+    Ok(Json(json!({
+        "pending_receipt": receipt_json(&row, linked.get(&row.id).copied())
+    })))
 }
 
 fn internal<E: std::fmt::Display>(e: E) -> (StatusCode, String) {

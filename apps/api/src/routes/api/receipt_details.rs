@@ -59,7 +59,10 @@ pub async fn save(
     let Some(row) = saved else {
         return Err((StatusCode::NOT_FOUND, "pending receipt not found".into()));
     };
-    Ok(Json(json!({ "pending_receipt": receipt_json(&row) })))
+    let linked = crate::claims::linked_business_map(&state.db)
+        .await
+        .map_err(internal)?;
+    Ok(Json(json!({ "pending_receipt": receipt_json(&row, linked.get(&row.id).copied()) })))
 }
 
 pub async fn unlink(
@@ -70,7 +73,10 @@ pub async fn unlink(
     let Some(row) = saved else {
         return Err((StatusCode::NOT_FOUND, "pending receipt not found".into()));
     };
-    Ok(Json(json!({ "pending_receipt": receipt_json(&row) })))
+    let linked = crate::claims::linked_business_map(&state.db)
+        .await
+        .map_err(internal)?;
+    Ok(Json(json!({ "pending_receipt": receipt_json(&row, linked.get(&row.id).copied()) })))
 }
 
 pub async fn image(

@@ -1,9 +1,9 @@
-//! Claim flags on a transaction or a pending receipt.
+//! Claim flags and purpose on a transaction or a pending receipt.
 //!
-//! A row stores a JSON array. New choices are `Not claiming`, `RemixMix`, and
-//! `Cencora`. RemixMix and Cencora may both be set (a dual claim). Not claiming
-//! is exclusive. An empty column is not yet decided, which is a different state
-//! from Not claiming. A stored `Client-X` value is still read and is not rewritten.
+//! Purpose is one choice: Personal, RemixMix, or Cencora. Empty means not yet
+//! decided. Packs are worked out from that purpose and the account that paid.
+//! The B22 JSON flags stay on the row and are not rewritten by a purpose save.
+//! A stored `Client-X` value is still read and is not renamed.
 
 use serde_json::Value;
 
@@ -115,6 +115,243 @@ pub fn is_dual(flags: &[String]) -> bool {
     flags.iter().any(|f| f == REMIXMIX) && flags.iter().any(|f| is_client_flag(f))
 }
 
+pub const PURPOSE_PERSONAL: &str = "Personal";
+pub const PURPOSE_REMIX: &str = "RemixMix";
+pub const PURPOSE_CENCORA: &str = "Cencora";
+
+pub const SUMMARY_NOT_DECIDED: &str = "Nothing chosen yet.";
+pub const SUMMARY_NO_CLAIM: &str = "No claim.";
+pub const SUMMARY_BUSINESS: &str = "Business expense, no claim";
+pub const SUMMARY_REMIX: &str = "Claim from RemixMix";
+pub const SUMMARY_BOTH: &str =
+    "Claim from RemixMix and a Cencora claim. Counted once.";
+pub const SUMMARY_CLIENT: &str = "Cencora claim";
+pub const SUMMARY_WAITING: &str = "Waiting on payment account";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    Personal,
+    RemixMix,
+    Cencora,
+}
+
+/// Whether the paying account is a business account, a personal account, or not known yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PayingSide {
+    Business,
+    Personal,
+    Unknown,
+}
+
+impl PayingSide {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PayingSide::Business => "business",
+            PayingSide::Personal => "personal",
+            PayingSide::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DerivedClaim {
+    pub remixmix: bool,
+    pub cencora: bool,
+    pub summary: &'static str,
+}
+
+/// Read a stored purpose. Blank or unknown is not yet decided.
+pub fn parse_purpose(raw: Option<&str>) -> Option<Purpose> {
+    match raw.map(str::trim).filter(|s| !s.is_empty())? {
+        PURPOSE_PERSONAL => Some(Purpose::Personal),
+        PURPOSE_REMIX => Some(Purpose::RemixMix),
+        PURPOSE_CENCORA => Some(Purpose::Cencora),
+        _ => None,
+    }
+}
+
+/// Store a purpose. Empty clears it. Anything else is rejected.
+pub fn normalize_purpose(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    match raw {
+        PURPOSE_PERSONAL | PURPOSE_REMIX | PURPOSE_CENCORA => Ok(Some(raw.to_string())),
+        _ => Err("purpose must be Personal, RemixMix, or Cencora".into()),
+    }
+}
+
+/// Map a stored B22 flag list onto a purpose. Not claiming wins, then any client tick.
+pub fn purpose_from_stored_flags(flags: &[String]) -> Option<&'static str> {
+    let not_claiming = flags.iter().any(|flag| flag == NOT_CLAIMING);
+    let client = flags.iter().any(|flag| is_client_flag(flag));
+    let remix = flags.iter().any(|flag| flag == REMIXMIX);
+    if not_claiming {
+        Some(PURPOSE_PERSONAL)
+    } else if client {
+        Some(PURPOSE_CENCORA)
+    } else if remix {
+        Some(PURPOSE_REMIX)
+    } else {
+        None
+    }
+}
+
+/// Tally's own account type decides when it is one of the canonical types.
+/// Otherwise Tide and Capital on Tap are business, and every other account is personal.
+pub fn account_is_business(
+    account_type: Option<&str>,
+    display_name: &str,
+    custom_display_name: Option<&str>,
+) -> bool {
+    if let Some(raw) = account_type.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = raw.to_ascii_lowercase();
+        if crate::account_types::is_canonical(&lower) {
+            return lower.starts_with("business");
+        }
+    }
+    let blob = format!(
+        "{display_name} {}",
+        custom_display_name.unwrap_or("")
+    )
+    .to_ascii_lowercase();
+    blob.contains("tide") || blob.contains("capital on tap") || blob.contains("capitalontap")
+}
+
+pub fn paying_side_of_account(
+    account_type: Option<&str>,
+    display_name: &str,
+    custom_display_name: Option<&str>,
+) -> PayingSide {
+    if account_is_business(account_type, display_name, custom_display_name) {
+        PayingSide::Business
+    } else {
+        PayingSide::Personal
+    }
+}
+
+/// A linked transaction uses that account. Cash with no link is personal.
+/// Payment not set, or a card that is still unmatched and has no business/personal
+/// account chosen, is not known yet.
+pub fn paying_side_of_receipt(
+    linked: bool,
+    linked_is_business: Option<bool>,
+    payment_kind: Option<&str>,
+    account_scope: Option<&str>,
+) -> PayingSide {
+    if linked {
+        return match linked_is_business {
+            Some(true) => PayingSide::Business,
+            Some(false) => PayingSide::Personal,
+            None => PayingSide::Unknown,
+        };
+    }
+    match payment_kind
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" | "unknown" => PayingSide::Unknown,
+        "cash" => PayingSide::Personal,
+        "account" => match account_scope.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+            "business" => PayingSide::Business,
+            "personal" => PayingSide::Personal,
+            _ => PayingSide::Unknown,
+        },
+        _ => PayingSide::Unknown,
+    }
+}
+
+pub fn derive_claim(purpose: Option<Purpose>, paying: PayingSide) -> DerivedClaim {
+    let Some(purpose) = purpose else {
+        return DerivedClaim {
+            remixmix: false,
+            cencora: false,
+            summary: SUMMARY_NOT_DECIDED,
+        };
+    };
+    match (purpose, paying) {
+        (Purpose::Personal, _) => DerivedClaim {
+            remixmix: false,
+            cencora: false,
+            summary: SUMMARY_NO_CLAIM,
+        },
+        (Purpose::RemixMix, PayingSide::Business) => DerivedClaim {
+            remixmix: false,
+            cencora: false,
+            summary: SUMMARY_BUSINESS,
+        },
+        (Purpose::RemixMix, PayingSide::Personal) => DerivedClaim {
+            remixmix: true,
+            cencora: false,
+            summary: SUMMARY_REMIX,
+        },
+        (Purpose::RemixMix, PayingSide::Unknown) => DerivedClaim {
+            remixmix: false,
+            cencora: false,
+            summary: SUMMARY_WAITING,
+        },
+        (Purpose::Cencora, PayingSide::Personal) => DerivedClaim {
+            remixmix: true,
+            cencora: true,
+            summary: SUMMARY_BOTH,
+        },
+        (Purpose::Cencora, PayingSide::Business) => DerivedClaim {
+            remixmix: false,
+            cencora: true,
+            summary: SUMMARY_CLIENT,
+        },
+        (Purpose::Cencora, PayingSide::Unknown) => DerivedClaim {
+            remixmix: false,
+            cencora: false,
+            summary: SUMMARY_WAITING,
+        },
+    }
+}
+
+/// Pack flags for a stored purpose. `None` means no purpose is stored, so the
+/// caller keeps the B22 ticks. `Some` is the derived list, which may be empty.
+pub fn purpose_pack_flags(purpose: Option<&str>, paying: PayingSide) -> Option<Vec<String>> {
+    let purpose = parse_purpose(purpose)?;
+    let derived = derive_claim(Some(purpose), paying);
+    let mut flags = Vec::new();
+    if derived.remixmix {
+        flags.push(REMIXMIX.to_string());
+    }
+    if derived.cencora {
+        flags.push(CLIENT.to_string());
+    }
+    Some(flags)
+}
+
+pub async fn linked_business_map(
+    db: &crate::db::Db,
+) -> anyhow::Result<std::collections::HashMap<i64, bool>> {
+    let mut rows = db
+        .conn
+        .query(
+            "SELECT p.id, a.account_type, a.display_name, a.custom_display_name
+             FROM pending_receipt p
+             JOIN transactions t ON t.id = p.linked_transaction_id
+             JOIN accounts a ON a.id = t.account_id",
+            (),
+        )
+        .await?;
+    let mut out = std::collections::HashMap::new();
+    while let Some(row) = rows.next().await? {
+        let id: i64 = row.get(0)?;
+        let account_type: Option<String> = row.get(1)?;
+        let display_name: String = row.get(2)?;
+        let custom: Option<String> = row.get(3)?;
+        out.insert(
+            id,
+            account_is_business(account_type.as_deref(), &display_name, custom.as_deref()),
+        );
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,6 +423,96 @@ mod tests {
         assert!(!is_dual(&parse_stored(Some("[\"RemixMix\"]"))));
         assert!(!is_dual(&parse_stored(Some("[\"remixmix\"]"))));
         assert!(is_dual(&parse_stored(Some("[\"RemixMix\",\"Client-X\"]"))));
+    }
+
+    #[test]
+    fn purpose_follows_the_paying_account() {
+        use PayingSide::*;
+        let personal = Some(Purpose::Personal);
+        let remix = Some(Purpose::RemixMix);
+        let client = Some(Purpose::Cencora);
+        assert_eq!(derive_claim(personal, Personal).summary, SUMMARY_NO_CLAIM);
+        assert_eq!(derive_claim(personal, Business).summary, SUMMARY_NO_CLAIM);
+        assert_eq!(derive_claim(personal, Unknown).summary, SUMMARY_NO_CLAIM);
+        assert!(!derive_claim(personal, Personal).remixmix);
+        assert_eq!(derive_claim(remix, Business).summary, SUMMARY_BUSINESS);
+        assert!(!derive_claim(remix, Business).remixmix);
+        let remix_personal = derive_claim(remix, Personal);
+        assert!(remix_personal.remixmix && !remix_personal.cencora);
+        assert_eq!(remix_personal.summary, SUMMARY_REMIX);
+        let both = derive_claim(client, Personal);
+        assert!(both.remixmix && both.cencora);
+        assert_eq!(both.summary, SUMMARY_BOTH);
+        let client_only = derive_claim(client, Business);
+        assert!(!client_only.remixmix && client_only.cencora);
+        assert_eq!(client_only.summary, SUMMARY_CLIENT);
+        assert_eq!(derive_claim(remix, Unknown).summary, SUMMARY_WAITING);
+        assert_eq!(derive_claim(client, Unknown).summary, SUMMARY_WAITING);
+        assert!(!derive_claim(client, Unknown).cencora);
+        assert_eq!(derive_claim(None, Personal).summary, SUMMARY_NOT_DECIDED);
+    }
+
+    #[test]
+    fn business_accounts_are_tide_capital_on_tap_or_a_set_business_type() {
+        assert!(account_is_business(Some("business_current"), "Smile", None));
+        assert!(account_is_business(
+            Some("business_credit_card"),
+            "Other",
+            None
+        ));
+        assert!(!account_is_business(Some("current"), "Tide Current Account", None));
+        assert!(account_is_business(Some("TRANSACTION"), "Tide Current Account", None));
+        assert!(account_is_business(None, "Capital on Tap", None));
+        assert!(account_is_business(Some("TRANSACTION"), "Capital on Tap", None));
+        assert!(!account_is_business(Some("TRANSACTION"), "Smile", None));
+        assert!(!account_is_business(None, "Vanquis", None));
+        assert_eq!(
+            paying_side_of_receipt(false, None, Some("unknown"), Some("business")),
+            PayingSide::Unknown
+        );
+        assert_eq!(
+            paying_side_of_receipt(false, None, Some("cash"), None),
+            PayingSide::Personal
+        );
+        assert_eq!(
+            paying_side_of_receipt(false, None, Some("account"), Some("business")),
+            PayingSide::Business
+        );
+        assert_eq!(
+            paying_side_of_receipt(true, Some(false), Some("unknown"), None),
+            PayingSide::Personal
+        );
+    }
+
+    #[test]
+    fn stored_ticks_map_onto_one_purpose() {
+        assert_eq!(
+            purpose_from_stored_flags(&parse_stored(Some("[\"Not claiming\"]"))),
+            Some(PURPOSE_PERSONAL)
+        );
+        assert_eq!(
+            purpose_from_stored_flags(&parse_stored(Some("[\"Cencora\"]"))),
+            Some(PURPOSE_CENCORA)
+        );
+        assert_eq!(
+            purpose_from_stored_flags(&parse_stored(Some("[\"RemixMix\",\"Cencora\"]"))),
+            Some(PURPOSE_CENCORA)
+        );
+        assert_eq!(
+            purpose_from_stored_flags(&parse_stored(Some("[\"Client-X\"]"))),
+            Some(PURPOSE_CENCORA)
+        );
+        assert_eq!(
+            purpose_from_stored_flags(&parse_stored(Some("[\"RemixMix\"]"))),
+            Some(PURPOSE_REMIX)
+        );
+        assert_eq!(purpose_from_stored_flags(&[]), None);
+        assert!(normalize_purpose(Some("Other")).is_err());
+        assert_eq!(normalize_purpose(Some("")).unwrap(), None);
+        assert_eq!(
+            normalize_purpose(Some(" RemixMix ")).unwrap().as_deref(),
+            Some(PURPOSE_REMIX)
+        );
     }
 
     async fn test_db() -> Db {
@@ -362,7 +689,8 @@ mod tests {
             .execute(
                 "UPDATE pending_receipt
                  SET linked_transaction_id = ?1, payment_kind = 'account',
-                     account_scope = 'business', extracted_supplier = 'Shop', claim_flags = ?2
+                     account_scope = 'business', extracted_supplier = 'Shop', claim_flags = ?2,
+                     purpose = 'Cencora'
                  WHERE id = ?3",
                 libsql::params![txn, both.clone(), receipt_id],
             )
@@ -388,6 +716,7 @@ mod tests {
             saved.claim_flags,
             vec![REMIXMIX.to_string(), CLIENT.to_string()]
         );
+        assert_eq!(saved.purpose.as_deref(), Some(PURPOSE_CENCORA));
     }
 
     #[tokio::test]

@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { ClaimFlagToggles } from "@/components/ClaimFlagToggles";
+import { PurposeChoice } from "@/components/PurposeChoice";
+import { payingSideOfReceipt, type PayingSide } from "@/lib/claims";
 import { api } from "@/lib/api";
 import { formatDate, formatMoney } from "@/lib/format";
 import type { Category } from "@/types/api";
@@ -21,6 +22,8 @@ export interface ManualExpenseRow {
   client_name: string | null;
   notes: string | null;
   claim_flags: string[];
+  purpose: string | null;
+  paying: PayingSide;
   on_final_pack: boolean;
 }
 
@@ -103,7 +106,7 @@ export function ManualExpenseForm({
   const [categoryId, setCategoryId] = useState(row?.category_id ? String(row.category_id) : "");
   const [client, setClient] = useState(row?.client_name ?? "");
   const [notes, setNotes] = useState(row?.notes ?? "");
-  const [flags, setFlags] = useState<string[]>(row?.claim_flags ?? []);
+  const [purpose, setPurpose] = useState<string | null>(row?.purpose ?? null);
   const [voidReason, setVoidReason] = useState("");
   const [duplicates, setDuplicates] = useState<DuplicateWarning[]>([]);
   const locked = row?.on_final_pack ?? false;
@@ -120,7 +123,8 @@ export function ManualExpenseForm({
         payment_kind: payment,
         account_scope: scope,
         category_id: categoryId ? Number(categoryId) : null,
-        claim_flags: flags,
+        purpose,
+        set_purpose: true,
         client,
         notes,
       };
@@ -271,7 +275,21 @@ export function ManualExpenseForm({
         />
       </label>
       <div className="sm:col-span-2">
-        <ClaimFlagToggles flags={flags} disabled={locked || save.isPending} onChange={setFlags} />
+        <PurposeChoice
+          name={row ? `expense-purpose-${row.id}` : "expense-purpose-new"}
+          purpose={purpose}
+          paying={
+            row?.linked_transaction_id != null
+              ? row.paying
+              : payingSideOfReceipt({
+                  linked: false,
+                  paymentKind: payment,
+                  accountScope: scope,
+                })
+          }
+          disabled={locked || save.isPending}
+          onChange={setPurpose}
+        />
       </div>
       <div className="sm:col-span-2 flex flex-wrap items-center gap-2">
         <button className="btn-cta text-sm" type="submit" disabled={locked || save.isPending}>

@@ -80,6 +80,9 @@ pub struct Candidate {
     pub account: String,
     pub evidence: Evidence,
     pub claim_flags: Vec<String>,
+    pub purpose: Option<String>,
+    pub paying: String,
+    pub claim_summary: String,
     pub packs: Vec<PackRef>,
     pub selectable: bool,
     pub reason: Option<String>,
@@ -121,6 +124,8 @@ struct ItemRow {
     category: String,
     receipt_link: String,
     flags: Vec<String>,
+    purpose: Option<String>,
+    paying: claims::PayingSide,
     slot1: Option<String>,
     slot2: Option<String>,
 }
@@ -462,7 +467,7 @@ pub async fn trip_candidates(
                     COALESCE(NULLIF(t.merchant_name, ''), NULLIF(t.counterparty_name, ''), t.description, ''),
                     COALESCE(t.description, ''),
                     t.receipt_photo_id, t.claim_flags, t.claim_pack_id, t.claim_pack_id_2,
-                    t.account_id,
+                    t.account_id, t.purpose, a.account_type, a.display_name, a.custom_display_name,
                     CASE
                         WHEN a.custom_display_name IS NOT NULL AND a.custom_display_name != ''
                         THEN a.custom_display_name
@@ -489,7 +494,17 @@ pub async fn trip_candidates(
         let slot1: Option<String> = row.get(8)?;
         let slot2: Option<String> = row.get(9)?;
         let account_id: i64 = row.get(10)?;
-        let account: String = row.get(11)?;
+        let purpose: Option<String> = row.get(11)?;
+        let account_type: Option<String> = row.get(12)?;
+        let display_name: String = row.get(13)?;
+        let custom: Option<String> = row.get(14)?;
+        let account: String = row.get(15)?;
+        let paying = claims::paying_side_of_account(
+            account_type.as_deref(),
+            &display_name,
+            custom.as_deref(),
+        );
+        let summary = claims::derive_claim(claims::parse_purpose(purpose.as_deref()), paying).summary;
         let Some(date) = london_date(ts) else {
             continue;
         };
@@ -524,6 +539,9 @@ pub async fn trip_candidates(
             account,
             evidence: Evidence { badge, link },
             claim_flags: flags,
+            purpose: purpose_label(purpose.as_deref()),
+            paying: paying.as_str().to_string(),
+            claim_summary: summary.to_string(),
             packs: refs,
             selectable: reason.is_none(),
             reason,
@@ -539,7 +557,8 @@ pub async fn trip_candidates(
                     COALESCE(NULLIF(p.currency, ''), 'GBP'),
                     COALESCE(p.extracted_supplier, ''),
                     p.photo_id, p.source, p.primary_file_id, p.claim_flags,
-                    p.claim_pack_id, p.claim_pack_id_2, p.email_received_at, p.created_at
+                    p.claim_pack_id, p.claim_pack_id_2, p.email_received_at, p.created_at,
+                    p.purpose, p.payment_kind, p.account_scope
              FROM pending_receipt p
              WHERE p.voided_at IS NULL
                AND p.linked_transaction_id IS NULL
@@ -565,6 +584,16 @@ pub async fn trip_candidates(
         let slot2: Option<String> = row.get(10)?;
         let email_at: Option<i64> = row.get(11)?;
         let created_at: i64 = row.get(12)?;
+        let purpose: Option<String> = row.get(13)?;
+        let payment_kind: Option<String> = row.get(14)?;
+        let account_scope: Option<String> = row.get(15)?;
+        let paying = claims::paying_side_of_receipt(
+            false,
+            None,
+            payment_kind.as_deref(),
+            account_scope.as_deref(),
+        );
+        let summary = claims::derive_claim(claims::parse_purpose(purpose.as_deref()), paying).summary;
         let manual = source.as_deref() == Some("manual");
         let (date, undated_anchor) = if let Some(ts) = extracted {
             (london_date(ts), None)
@@ -606,6 +635,9 @@ pub async fn trip_candidates(
             account: String::new(),
             evidence: Evidence { badge, link },
             claim_flags: flags,
+            purpose: purpose_label(purpose.as_deref()),
+            paying: paying.as_str().to_string(),
+            claim_summary: summary.to_string(),
             packs: refs,
             selectable: reason.is_none(),
             reason,
@@ -633,6 +665,17 @@ pub async fn trip_candidates(
                 amount_cents,
             })
             .collect(),
+    })
+}
+
+fn purpose_label(raw: Option<&str>) -> Option<String> {
+    claims::parse_purpose(raw).map(|item| {
+        match item {
+            claims::Purpose::Personal => claims::PURPOSE_PERSONAL,
+            claims::Purpose::RemixMix => claims::PURPOSE_REMIX,
+            claims::Purpose::Cencora => claims::PURPOSE_CENCORA,
+        }
+        .to_string()
     })
 }
 
@@ -920,9 +963,11 @@ async fn load_item(
                         COALESCE(NULLIF(t.merchant_name, ''), NULLIF(t.counterparty_name, ''), t.description, ''),
                         COALESCE(c.name, ''), t.receipt_photo_id, t.claim_flags,
                         t.claim_pack_id, t.claim_pack_id_2, t.is_credit,
-                        t.transfer_pair_id, t.transfer_await_account_id
+                        t.transfer_pair_id, t.transfer_await_account_id,
+                        t.purpose, a.account_type, a.display_name, a.custom_display_name
                  FROM transactions t
                  LEFT JOIN categories c ON c.id = t.category_id
+                 JOIN accounts a ON a.id = t.account_id
                  WHERE t.id = ?1",
                 libsql::params![item.id],
             )
@@ -953,6 +998,10 @@ async fn load_item(
         } else {
             claim_packs::pack_receipt_link(photo.as_deref(), None, false)
         };
+        let purpose: Option<String> = row.get(11)?;
+        let account_type: Option<String> = row.get(12)?;
+        let display_name: String = row.get(13)?;
+        let custom: Option<String> = row.get(14)?;
         return Ok(ItemRow {
             kind: item.kind.clone(),
             id: item.id,
@@ -962,6 +1011,12 @@ async fn load_item(
             category: row.get(3)?,
             receipt_link: link,
             flags,
+            purpose,
+            paying: claims::paying_side_of_account(
+                account_type.as_deref(),
+                &display_name,
+                custom.as_deref(),
+            ),
             slot1,
             slot2,
         });
@@ -972,7 +1027,8 @@ async fn load_item(
             "SELECT COALESCE(extracted_amount, 0), extracted_date,
                     COALESCE(extracted_supplier, ''), COALESCE(c.name, ''),
                     photo_id, source, primary_file_id, claim_flags,
-                    claim_pack_id, claim_pack_id_2, linked_transaction_id, voided_at
+                    claim_pack_id, claim_pack_id_2, linked_transaction_id, voided_at,
+                    p.purpose, p.payment_kind, p.account_scope
              FROM pending_receipt p
              LEFT JOIN categories c ON c.id = p.category_id
              WHERE p.id = ?1",
@@ -1003,6 +1059,9 @@ async fn load_item(
     let source: Option<String> = row.get(5)?;
     let file_id: Option<i64> = row.get(6)?;
     let extracted: Option<i64> = row.get(1)?;
+    let purpose: Option<String> = row.get(12)?;
+    let payment_kind: Option<String> = row.get(13)?;
+    let account_scope: Option<String> = row.get(14)?;
     Ok(ItemRow {
         kind: item.kind.clone(),
         id: item.id,
@@ -1019,6 +1078,13 @@ async fn load_item(
             source.as_deref() == Some("manual"),
         ),
         flags,
+        purpose,
+        paying: claims::paying_side_of_receipt(
+            false,
+            None,
+            payment_kind.as_deref(),
+            account_scope.as_deref(),
+        ),
         slot1,
         slot2,
     })
@@ -1059,32 +1125,56 @@ async fn attach_item(
     row: &ItemRow,
     remix_ids: &HashSet<String>,
 ) -> Result<(), TripError> {
-    let had_client = row.flags.iter().any(|flag| claims::is_client_flag(flag));
-    let mut flags = row.flags.clone();
-    flags.retain(|flag| flag != claims::NOT_CLAIMING);
-    if !had_client {
-        flags.push(CLIENT.to_string());
-    }
-    let stored = claims::normalize_claim_flags(&flags)
-        .map_err(TripError::Invalid)?;
-    let has_remix = row.flags.iter().any(|flag| flag == REMIXMIX)
-        || row.slot1.as_ref().is_some_and(|id| remix_ids.contains(id));
-    let (slot1, slot2) = place_client_slot(&row.slot1, &row.slot2, has_remix, remix_ids, pack_id);
     let now = chrono::Utc::now().timestamp();
-    let flag_sql = if row.kind == "pending_receipt" {
-        "UPDATE pending_receipt
-         SET claim_flags = ?1, claim_pack_id = ?2, claim_pack_id_2 = ?3, updated_at = ?4
-         WHERE id = ?5"
+    let (added, _slot1, _slot2) = if row.purpose.is_some() {
+        let derived = claims::purpose_pack_flags(row.purpose.as_deref(), row.paying);
+        let has_remix = derived
+            .as_ref()
+            .is_some_and(|flags| flags.iter().any(|flag| flag == REMIXMIX))
+            || row.flags.iter().any(|flag| flag == REMIXMIX)
+            || row.slot1.as_ref().is_some_and(|id| remix_ids.contains(id));
+        let (slot1, slot2) =
+            place_client_slot(&row.slot1, &row.slot2, has_remix, remix_ids, pack_id);
+        let sql = if row.kind == "pending_receipt" {
+            "UPDATE pending_receipt
+             SET claim_pack_id = ?1, claim_pack_id_2 = ?2, updated_at = ?3
+             WHERE id = ?4"
+        } else {
+            "UPDATE transactions
+             SET claim_pack_id = ?1, claim_pack_id_2 = ?2, updated_at = ?3
+             WHERE id = ?4"
+        };
+        tx.execute(sql, libsql::params![slot1.clone(), slot2.clone(), now, row.id])
+            .await?;
+        (0_i64, slot1, slot2)
     } else {
-        "UPDATE transactions
-         SET claim_flags = ?1, claim_pack_id = ?2, claim_pack_id_2 = ?3, updated_at = ?4
-         WHERE id = ?5"
+        let had_client = row.flags.iter().any(|flag| claims::is_client_flag(flag));
+        let mut flags = row.flags.clone();
+        flags.retain(|flag| flag != claims::NOT_CLAIMING);
+        if !had_client {
+            flags.push(CLIENT.to_string());
+        }
+        let stored = claims::normalize_claim_flags(&flags).map_err(TripError::Invalid)?;
+        let has_remix = row.flags.iter().any(|flag| flag == REMIXMIX)
+            || row.slot1.as_ref().is_some_and(|id| remix_ids.contains(id));
+        let (slot1, slot2) =
+            place_client_slot(&row.slot1, &row.slot2, has_remix, remix_ids, pack_id);
+        let flag_sql = if row.kind == "pending_receipt" {
+            "UPDATE pending_receipt
+             SET claim_flags = ?1, claim_pack_id = ?2, claim_pack_id_2 = ?3, updated_at = ?4
+             WHERE id = ?5"
+        } else {
+            "UPDATE transactions
+             SET claim_flags = ?1, claim_pack_id = ?2, claim_pack_id_2 = ?3, updated_at = ?4
+             WHERE id = ?5"
+        };
+        tx.execute(
+            flag_sql,
+            libsql::params![stored, slot1.clone(), slot2.clone(), now, row.id],
+        )
+        .await?;
+        (if had_client { 0_i64 } else { 1 }, slot1, slot2)
     };
-    tx.execute(
-        flag_sql,
-        libsql::params![stored, slot1, slot2, now, row.id],
-    )
-    .await?;
     tx.execute(
         "INSERT INTO claim_pack_line (
             pack_id, source_kind, source_id, amount_cents, occurred_on, supplier, category, receipt_link
@@ -1108,7 +1198,7 @@ async fn attach_item(
             pack_id.to_string(),
             row.kind.clone(),
             row.id,
-            if had_client { 0_i64 } else { 1 }
+            added
         ],
     )
     .await?;
@@ -1552,6 +1642,8 @@ mod tests {
             category_id: None,
             claim_flags: None,
             set_claim_flags: false,
+            purpose: None,
+            set_purpose: false,
             client_name: None,
             notes: None,
         }
@@ -2062,5 +2154,88 @@ mod tests {
         assert!(text.contains("ticket-bytes"));
         assert!(text.contains("No receipt (manual entry)"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_cencora_trip_includes_personal_and_business_payments() {
+        let db = test_db().await;
+        let client = create_client(&db, "Acme", None, true).await.unwrap();
+        let personal = db
+            .create_manual_account("Smile", "current", None)
+            .await
+            .unwrap();
+        let business = db
+            .create_manual_account("Tide", "business_current", None)
+            .await
+            .unwrap();
+        let day = midnight(2026, 7, 2);
+        let personal_id = db
+            .upsert_transaction(
+                personal.id, "trip-personal", day, "TAXI", 1500, "GBP", false, false, None, None,
+                None, None, None, None,
+            )
+            .await
+            .unwrap();
+        let business_id = db
+            .upsert_transaction(
+                business.id, "trip-business", day, "HOTEL", 4000, "GBP", false, false, None, None,
+                None, None, None, None,
+            )
+            .await
+            .unwrap();
+        for id in [personal_id, business_id] {
+            db.conn
+                .execute(
+                    "UPDATE transactions SET purpose = 'Cencora' WHERE id = ?1",
+                    libsql::params![id],
+                )
+                .await
+                .unwrap();
+        }
+        let pack = create_trip(
+            &db,
+            NewTrip {
+                client_id: client.id,
+                trip_start: "2026-07-01".into(),
+                trip_end: "2026-07-03".into(),
+                label: Some("Client trip".into()),
+                items: vec![
+                    ItemRef { kind: "transaction".into(), id: personal_id },
+                    ItemRef { kind: "transaction".into(), id: business_id },
+                ],
+            },
+        )
+        .await
+        .unwrap();
+        let line_ids: Vec<i64> = pack.lines.iter().map(|line| line.source_id).collect();
+        assert_eq!(line_ids, vec![personal_id, business_id]);
+        assert_eq!(pack.party, CLIENT);
+        let flags: String = {
+            let mut rows = db
+                .conn
+                .query(
+                    "SELECT COALESCE(claim_flags, '') FROM transactions WHERE id = ?1",
+                    libsql::params![personal_id],
+                )
+                .await
+                .unwrap();
+            rows.next().await.unwrap().unwrap().get(0).unwrap()
+        };
+        assert!(flags.is_empty(), "a purpose save does not rewrite the stored ticks");
+        let set = claim_packs::generate(&db, day).await.unwrap();
+        let remix: Vec<i64> = set
+            .packs
+            .iter()
+            .filter(|row| row.party == REMIXMIX)
+            .flat_map(|row| row.lines.iter().map(|line| line.source_id))
+            .collect();
+        let standard_client: Vec<i64> = set
+            .packs
+            .iter()
+            .filter(|row| row.party == CLIENT)
+            .flat_map(|row| row.lines.iter().map(|line| line.source_id))
+            .collect();
+        assert_eq!(remix, vec![personal_id]);
+        assert!(standard_client.is_empty());
     }
 }

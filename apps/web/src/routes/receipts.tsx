@@ -3,7 +3,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { Receipt } from "lucide-react";
 import { AddManualExpense, ManualExpenseCard } from "@/components/ManualExpenseForm";
-import { ClaimFlagToggles } from "@/components/ClaimFlagToggles";
+import { PurposeChoice } from "@/components/PurposeChoice";
+import { payingSideOfReceipt, type PayingSide } from "@/lib/claims";
 import { api } from "@/lib/api";
 import {
   nextRotation,
@@ -55,6 +56,8 @@ interface PendingReceipt {
   client_name: string | null;
   notes: string | null;
   claim_flags: string[];
+  purpose: string | null;
+  paying: PayingSide;
   on_final_pack: boolean;
   updated_at: number;
 }
@@ -130,8 +133,9 @@ function ReceiptsPage() {
           that the scan missed. Click a thumbnail to open the full receipt beside
           the fields, then zoom, pan, or rotate it while you type. Save stores your
           values, keeps the original OCR text, and matches a card payment straight
-          away: exact amount, within 3 days. Each receipt can be Not claiming, or
-          RemixMix and/or Cencora. Saving keeps an existing match and the claim choice.
+          away: exact amount, within 3 days. Pick Personal, RemixMix or Cencora.
+          Tally works out the claim from the account that paid. Saving keeps an
+          existing match and the purpose.
         </p>
       </header>
 
@@ -381,18 +385,18 @@ function ReceiptCard({ row }: { row: PendingReceipt }) {
   const [payment, setPayment] = useState(row.payment_kind ?? "unknown");
   const [scope, setScope] = useState(row.account_scope ?? (row.source === "email" ? "business" : ""));
   const [note, setNote] = useState("");
-  const [flags, setFlags] = useState<string[]>(row.claim_flags ?? []);
+  const [purpose, setPurpose] = useState<string | null>(row.purpose ?? null);
   const [imageFailed, setImageFailed] = useState(false);
   const [viewerOpen, setViewerOpen] = useState(false);
   const images = receiptImagePaths(row.id);
 
   useEffect(() => {
-    setFlags(row.claim_flags ?? []);
-  }, [row.claim_flags]);
+    setPurpose(row.purpose ?? null);
+  }, [row.purpose]);
 
-  const saveFlags = useMutation({
-    mutationFn: (claim_flags: string[]) =>
-      api.patch(`/api/pending-receipts/${row.id}`, { claim_flags }),
+  const savePurpose = useMutation({
+    mutationFn: (next: string | null) =>
+      api.patch(`/api/pending-receipts/${row.id}`, { purpose: next, set_purpose: true }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["pending-receipts"] }),
   });
   const save = useMutation({
@@ -561,12 +565,22 @@ function ReceiptCard({ row }: { row: PendingReceipt }) {
             </select>
           </label>
           <div className="sm:col-span-2">
-            <ClaimFlagToggles
-              flags={flags}
-              disabled={saveFlags.isPending}
-              onChange={(claim_flags) => {
-                setFlags(claim_flags);
-                saveFlags.mutate(claim_flags);
+            <PurposeChoice
+              name={`receipt-purpose-${row.id}`}
+              purpose={purpose}
+              paying={
+                row.linked_transaction_id != null
+                  ? row.paying
+                  : payingSideOfReceipt({
+                      linked: false,
+                      paymentKind: payment,
+                      accountScope: scope,
+                    })
+              }
+              disabled={savePurpose.isPending}
+              onChange={(next) => {
+                setPurpose(next);
+                savePurpose.mutate(next);
               }}
             />
           </div>
@@ -601,8 +615,8 @@ function ReceiptCard({ row }: { row: PendingReceipt }) {
             )}
           </div>
           {note && <p className="sm:col-span-2 text-sm">{note}</p>}
-          {saveFlags.isError && (
-            <p className="sm:col-span-2 text-xs text-orange">Could not save the claim choice.</p>
+          {savePurpose.isError && (
+            <p className="sm:col-span-2 text-xs text-orange">Could not save the purpose.</p>
           )}
           {save.isError && (
             <p className="sm:col-span-2 text-xs text-orange">{errorText(save.error)}</p>

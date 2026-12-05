@@ -35,6 +35,11 @@ pub struct SaveBody {
     pub account_scope: String,
     pub category_id: Option<i64>,
     pub claim_flags: Option<Vec<String>>,
+    /// Stored when `set_purpose` is true. Null or blank clears it.
+    #[serde(default)]
+    pub purpose: Option<String>,
+    #[serde(default)]
+    pub set_purpose: bool,
     pub client: Option<String>,
     pub notes: Option<String>,
 }
@@ -104,12 +109,13 @@ pub async fn void(
         .await
         .map_err(map_write)?;
     let names = state.db.claim_client_names().await.map_err(internal)?;
+    let linked = claims::linked_business_map(&state.db).await.map_err(internal)?;
     let client_name = row
         .client_id
         .and_then(|cid| names.get(&cid))
         .map(String::as_str);
     Ok(Json(json!({
-        "manual_expense": receipt_json_with(&row, client_name, false, &[]),
+        "manual_expense": receipt_json_with(&row, client_name, false, &[], linked.get(&row.id).copied()),
     })))
 }
 
@@ -132,6 +138,11 @@ fn input_from(body: &SaveBody) -> Result<ManualExpenseInput, (StatusCode, String
         ),
         None => (None, false),
     };
+    let purpose = if body.set_purpose {
+        claims::normalize_purpose(body.purpose.as_deref()).map_err(bad)?
+    } else {
+        None
+    };
     if let Some(category_id) = body.category_id {
         if category_id <= 0 {
             return Err(bad("category not found".into()));
@@ -148,6 +159,8 @@ fn input_from(body: &SaveBody) -> Result<ManualExpenseInput, (StatusCode, String
         category_id: body.category_id,
         claim_flags,
         set_claim_flags,
+        purpose,
+        set_purpose: body.set_purpose,
         client_name: body.client.clone(),
         notes: body.notes.clone(),
     })
@@ -159,6 +172,7 @@ async fn rows_json(
 ) -> Result<Vec<Value>, (StatusCode, String)> {
     let names = state.db.claim_client_names().await.map_err(internal)?;
     let locked = state.db.final_pack_pending_ids().await.map_err(internal)?;
+    let linked = claims::linked_business_map(&state.db).await.map_err(internal)?;
     Ok(rows
         .iter()
         .map(|row| {
@@ -166,7 +180,13 @@ async fn rows_json(
                 .client_id
                 .and_then(|id| names.get(&id))
                 .map(String::as_str);
-            receipt_json_with(row, client_name, locked.contains(&row.id), &[])
+            receipt_json_with(
+                row,
+                client_name,
+                locked.contains(&row.id),
+                &[],
+                linked.get(&row.id).copied(),
+            )
         })
         .collect())
 }
@@ -181,13 +201,20 @@ async fn saved_json(
         .pending_on_final_pack(saved.row.id)
         .await
         .map_err(internal)?;
+    let linked = claims::linked_business_map(&state.db).await.map_err(internal)?;
     let client_name = saved
         .row
         .client_id
         .and_then(|id| names.get(&id))
         .map(String::as_str);
     Ok(json!({
-        "manual_expense": receipt_json_with(&saved.row, client_name, locked, &[]),
+        "manual_expense": receipt_json_with(
+            &saved.row,
+            client_name,
+            locked,
+            &[],
+            linked.get(&saved.row.id).copied(),
+        ),
         "duplicates": saved.duplicates.iter().map(|dup| json!({
             "id": dup.id,
             "merchant": dup.merchant,

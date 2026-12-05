@@ -65,6 +65,8 @@ export interface Transaction {
   notes: string | null;
   /** Not claiming, RemixMix, and/or Cencora. Empty means not yet decided. */
   claim_flags?: string[];
+  /** Personal, RemixMix, or Cencora. Null means not yet decided. */
+  purpose?: string | null;
   dual?: boolean;
   /** Extracted payee (issued-by company, fee/period stripped). */
   payee?: string;

@@ -1,5 +1,18 @@
 import { describe, expect, it } from "vitest";
-import { applyClaimChoice, isDualClaim, normalizeClaimFlags } from "./claims";
+import {
+  applyClaimChoice,
+  deriveClaimSummary,
+  isDualClaim,
+  normalizeClaimFlags,
+  payingSideOfAccount,
+  payingSideOfReceipt,
+  SUMMARY_BOTH,
+  SUMMARY_BUSINESS,
+  SUMMARY_CLIENT,
+  SUMMARY_NO_CLAIM,
+  SUMMARY_REMIX,
+  SUMMARY_WAITING,
+} from "./claims";
 
 describe("claim flags", () => {
   it("keeps RemixMix and Cencora together", () => {
@@ -25,5 +38,32 @@ describe("claim flags", () => {
       "RemixMix",
       "Client-X",
     ]);
+  });
+});
+
+describe("purpose and paying account", () => {
+  it("works out the six claim cases", () => {
+    expect(deriveClaimSummary("Personal", "personal")).toBe(SUMMARY_NO_CLAIM);
+    expect(deriveClaimSummary("Personal", "business")).toBe(SUMMARY_NO_CLAIM);
+    expect(deriveClaimSummary("RemixMix", "business")).toBe(SUMMARY_BUSINESS);
+    expect(deriveClaimSummary("RemixMix", "personal")).toBe(SUMMARY_REMIX);
+    expect(deriveClaimSummary("Cencora", "personal")).toBe(SUMMARY_BOTH);
+    expect(deriveClaimSummary("Cencora", "business")).toBe(SUMMARY_CLIENT);
+  });
+
+  it("waits until the paying account is known", () => {
+    expect(deriveClaimSummary("Cencora", "unknown")).toBe(SUMMARY_WAITING);
+    expect(deriveClaimSummary("RemixMix", "unknown")).toBe(SUMMARY_WAITING);
+    expect(deriveClaimSummary(null, "unknown")).not.toBe(SUMMARY_WAITING);
+    expect(
+      payingSideOfReceipt({ linked: false, paymentKind: "unknown", accountScope: "business" }),
+    ).toBe("unknown");
+    expect(payingSideOfReceipt({ linked: false, paymentKind: "cash" })).toBe("personal");
+    expect(
+      payingSideOfAccount({ account_type: "TRANSACTION", display_name: "Capital on Tap" }),
+    ).toBe("business");
+    expect(
+      payingSideOfAccount({ account_type: "current", display_name: "Tide Current Account" }),
+    ).toBe("personal");
   });
 });

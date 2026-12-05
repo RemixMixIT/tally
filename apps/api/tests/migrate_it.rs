@@ -31,6 +31,7 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
     (24, "manual_receipt_details", include_str!("../migrations/0024_manual_receipt_details.sql")),
     (25, "pre_v1_data_model", include_str!("../migrations/0025_pre_v1_data_model.sql")),
     (26, "claim_choice", include_str!("../migrations/0026_claim_choice.sql")),
+    (27, "purpose", include_str!("../migrations/0027_purpose.sql")),
 ];
 
 async fn run(conn: &Connection) -> anyhow::Result<()> {
@@ -84,7 +85,7 @@ async fn all_migrations_apply_under_libsql() {
     let conn = db.connect().unwrap();
 
     run(&conn).await.unwrap();
-    assert_eq!(versions(&conn).await, (1..=26).collect::<Vec<_>>());
+    assert_eq!(versions(&conn).await, (1..=27).collect::<Vec<_>>());
 
     // The real migration SQL produced real tables under libsql's dialect.
     let mut rows = conn
@@ -100,7 +101,7 @@ async fn all_migrations_apply_under_libsql() {
 
     // Idempotent re-run.
     run(&conn).await.unwrap();
-    assert_eq!(versions(&conn).await, (1..=26).collect::<Vec<_>>());
+    assert_eq!(versions(&conn).await, (1..=27).collect::<Vec<_>>());
 }
 
 #[tokio::test]
@@ -160,7 +161,7 @@ async fn populated_db_keeps_existing_rows_after_0014() {
     .unwrap();
 
     run(&conn).await.unwrap();
-    assert_eq!(versions(&conn).await, (1..=26).collect::<Vec<_>>());
+    assert_eq!(versions(&conn).await, (1..=27).collect::<Vec<_>>());
 
     let mut rows = conn
         .query("SELECT display_name FROM accounts WHERE truelayer_id = 'tl-seed'", ())
@@ -244,7 +245,7 @@ async fn populated_0014_mortgages_survive_0015_index() {
     .unwrap();
 
     run(&conn).await.unwrap();
-    assert_eq!(versions(&conn).await, (1..=26).collect::<Vec<_>>());
+    assert_eq!(versions(&conn).await, (1..=27).collect::<Vec<_>>());
 
     let mut rows = conn
         .query(

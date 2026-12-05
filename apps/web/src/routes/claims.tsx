@@ -1,7 +1,7 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Flag } from "lucide-react";
-import { ClaimFlagToggles } from "@/components/ClaimFlagToggles";
+import { PurposeChoice } from "@/components/PurposeChoice";
 import { AddManualExpense } from "@/components/ManualExpenseForm";
 import { TripClaimWizard } from "@/components/TripClaimWizard";
 import { api } from "@/lib/api";
@@ -22,6 +22,8 @@ interface PendingReceipt {
   source: string | null;
   linked_transaction_id: number | null;
   claim_flags: string[];
+  purpose: string | null;
+  paying: "business" | "personal" | "unknown";
   dual: boolean;
 }
 
@@ -33,8 +35,8 @@ function ClaimsPage() {
       api.get<{ pending_receipts: PendingReceipt[] }>("/api/pending-receipts"),
   });
   const save = useMutation({
-    mutationFn: ({ id, claim_flags }: { id: number; claim_flags: string[] }) =>
-      api.patch(`/api/pending-receipts/${id}`, { claim_flags }),
+    mutationFn: ({ id, purpose }: { id: number; purpose: string | null }) =>
+      api.patch(`/api/pending-receipts/${id}`, { purpose, set_purpose: true }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["pending-receipts"] }),
   });
 
@@ -46,10 +48,10 @@ function ClaimsPage() {
         <p className="text-[10px] uppercase tracking-widest text-mid mb-1 flex items-center gap-1.5">
           <Flag className="size-3.5" /> Claims
         </p>
-        <h1 className="text-2xl font-extrabold tracking-tight">Claim flags</h1>
+        <h1 className="text-2xl font-extrabold tracking-tight">Purpose</h1>
         <p className="text-sm text-mid mt-2 max-w-xl">
-          Choose Not claiming, or RemixMix and/or Cencora. Nothing chosen means not
-          yet decided. A bank transaction is marked from{" "}
+          Pick Personal, RemixMix or Cencora. Nothing chosen means not yet decided.
+          Tally works out the claim from the account that paid. A bank transaction is marked from{" "}
           <Link to="/transactions" className="underline">
             Transactions
           </Link>
@@ -71,7 +73,7 @@ function ClaimsPage() {
       )}
       {!receipts.isLoading && rows.length === 0 && (
         <div className="card p-5 text-sm text-mid">
-          No pending receipts yet. When one is waiting, its flags go here.
+          No pending receipts yet. When one is waiting, its purpose goes here.
         </div>
       )}
 
@@ -98,10 +100,12 @@ function ClaimsPage() {
                 )}
               </p>
             </div>
-            <ClaimFlagToggles
-              flags={row.claim_flags}
+            <PurposeChoice
+              name={`claim-purpose-${row.id}`}
+              purpose={row.purpose}
+              paying={row.paying}
               disabled={save.isPending}
-              onChange={(claim_flags) => save.mutate({ id: row.id, claim_flags })}
+              onChange={(purpose) => save.mutate({ id: row.id, purpose })}
             />
             {row.linked_transaction_id != null && (
               <p className="text-xs text-mid mt-2">
@@ -112,7 +116,7 @@ function ClaimsPage() {
         ))}
       </ul>
       {save.isError && (
-        <p className="text-xs text-orange mt-3">Could not save those flags.</p>
+        <p className="text-xs text-orange mt-3">Could not save that purpose.</p>
       )}
       <ClaimPacks />
     </div>

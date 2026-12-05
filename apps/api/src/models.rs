@@ -356,6 +356,9 @@ pub struct Transaction {
     /// JSON array of claim choices. Empty when the column is null (not yet decided).
     #[serde(default)]
     pub claim_flags: Vec<String>,
+    /// Personal, RemixMix, or Cencora. Null means not yet decided.
+    #[serde(default)]
+    pub purpose: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -389,13 +392,14 @@ impl FromLibsqlRow for Transaction {
                 let raw: Option<String> = col_opt!(c, row, "claim_flags");
                 crate::claims::parse_stored(raw.as_deref())
             },
+            purpose: col_opt!(c, row, "purpose"),
             created_at: col!(c, row, "created_at"),
             updated_at: col!(c, row, "updated_at"),
         })
     }
 }
 
-/// A receipt that is not yet a matched bank line. Claim flags live on the row.
+/// A receipt that is not yet a matched bank line. Purpose and claim flags live on the row.
 #[derive(Debug, Clone, Serialize)]
 pub struct PendingReceipt {
     pub id: i64,
@@ -429,6 +433,9 @@ pub struct PendingReceipt {
     pub primary_file_id: Option<i64>,
     #[serde(default)]
     pub claim_flags: Vec<String>,
+    /// Personal, RemixMix, or Cencora. Null means not yet decided.
+    #[serde(default)]
+    pub purpose: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -470,6 +477,7 @@ impl FromLibsqlRow for PendingReceipt {
                 let raw: Option<String> = col_opt!(c, row, "claim_flags");
                 crate::claims::parse_stored(raw.as_deref())
             },
+            purpose: col_opt!(c, row, "purpose"),
             created_at: col!(c, row, "created_at"),
             updated_at: col!(c, row, "updated_at"),
         })

@@ -105,6 +105,8 @@ pub struct ManualExpenseInput {
     pub category_id: Option<i64>,
     pub claim_flags: Option<String>,
     pub set_claim_flags: bool,
+    pub purpose: Option<String>,
+    pub set_purpose: bool,
     pub client_name: Option<String>,
     pub notes: Option<String>,
 }
@@ -1281,15 +1283,35 @@ impl Db {
         let now = chrono::Utc::now().timestamp();
         let notes = blank_to_none(input.notes.as_deref());
         let merchant = input.merchant.trim().chars().take(200).collect::<String>();
+        let existing_for_keep = if id.is_some() && (!input.set_claim_flags || !input.set_purpose) {
+            Some(
+                self.get_pending_receipt(id.expect("update id"))
+                    .await
+                    .map_err(write_db)?
+                    .ok_or(ManualWriteError::NotFound)?,
+            )
+        } else {
+            None
+        };
         let claim_flags = if input.set_claim_flags || id.is_none() {
             input.claim_flags.clone()
         } else {
-            let existing = self
-                .get_pending_receipt(id.expect("update id"))
-                .await
-                .map_err(write_db)?
-                .ok_or(ManualWriteError::NotFound)?;
-            crate::claims::normalize_claim_flags(&existing.claim_flags).unwrap_or(None)
+            crate::claims::normalize_claim_flags(
+                &existing_for_keep
+                    .as_ref()
+                    .ok_or(ManualWriteError::NotFound)?
+                    .claim_flags,
+            )
+            .unwrap_or(None)
+        };
+        let purpose = if input.set_purpose || id.is_none() {
+            input.purpose.clone()
+        } else {
+            existing_for_keep
+                .as_ref()
+                .ok_or(ManualWriteError::NotFound)?
+                .purpose
+                .clone()
         };
         let id = if let Some(id) = id {
             self.conn
@@ -1310,8 +1332,9 @@ impl Db {
                         category_id = ?12,
                         client_id = ?13,
                         claim_flags = ?14,
-                        updated_at = ?15
-                     WHERE id = ?16 AND source = 'manual'",
+                        purpose = ?15,
+                        updated_at = ?16
+                     WHERE id = ?17 AND source = 'manual'",
                     libsql::params![
                         input.amount_cents,
                         input.date_utc,
@@ -1327,6 +1350,7 @@ impl Db {
                         input.category_id,
                         client_id,
                         claim_flags.clone(),
+                        purpose.clone(),
                         now,
                         id,
                     ],
@@ -1342,10 +1366,10 @@ impl Db {
                         photo_id, extracted_amount, extracted_date, extracted_supplier, status,
                         linked_transaction_id, created_at, updated_at, flagged_for_review,
                         account_scope, payment_kind, source, detail_source, notes, currency,
-                        original_amount_cents, category_id, client_id, claim_flags
+                        original_amount_cents, category_id, client_id, claim_flags, purpose
                      ) VALUES (
                         NULL, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'manual', 'manual',
-                        ?11, ?12, ?13, ?14, ?15, ?16
+                        ?11, ?12, ?13, ?14, ?15, ?16, ?17
                      ) RETURNING id",
                     libsql::params![
                         input.amount_cents,
@@ -1364,6 +1388,7 @@ impl Db {
                         input.category_id,
                         client_id,
                         claim_flags,
+                        purpose,
                     ],
                 )
                 .await
@@ -3316,6 +3341,8 @@ mod tests {
             category_id: None,
             claim_flags: None,
             set_claim_flags: true,
+            purpose: None,
+            set_purpose: false,
             client_name: None,
             notes: None,
         }

@@ -1073,6 +1073,7 @@ mod tests {
             transfer_unmatchable: 0,
             transfer_await_account_id: None,
             claim_flags: Vec::new(),
+            purpose: None,
             created_at: 0,
             updated_at: 0,
         }

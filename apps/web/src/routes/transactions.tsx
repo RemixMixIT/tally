@@ -100,9 +100,9 @@ function TransactionsPage() {
     onSuccess: () => qc.invalidateQueries({ queryKey: ["transactions"] }),
   });
 
-  const saveFlags = useMutation({
-    mutationFn: ({ id, claim_flags }: { id: number; claim_flags: string[] }) =>
-      api.patch(`/api/transactions/${id}`, { claim_flags }),
+  const savePurpose = useMutation({
+    mutationFn: ({ id, purpose }: { id: number; purpose: string | null }) =>
+      api.patch(`/api/transactions/${id}`, { purpose, set_purpose: true }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["transactions"] });
       qc.invalidateQueries({ queryKey: ["transaction"] });
@@ -424,8 +424,8 @@ function TransactionsPage() {
           onSetNotes={(notes) =>
             saveNotes.mutate({ id: selectedTxn.id, notes })
           }
-          onSetClaimFlags={(claim_flags) =>
-            saveFlags.mutate({ id: selectedTxn.id, claim_flags })
+          onSetPurpose={(purpose) =>
+            savePurpose.mutate({ id: selectedTxn.id, purpose })
           }
         />
       )}

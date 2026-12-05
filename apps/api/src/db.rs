@@ -1118,7 +1118,7 @@ impl Db {
                     counterparty_name = COALESCE(excluded.counterparty_name, transactions.counterparty_name),
                     raw_json = COALESCE(excluded.raw_json, transactions.raw_json),
                     updated_at = excluded.updated_at
-                 -- category_id, notes, receipt_photo_id, claim flags and claim pack ids
+                 -- category_id, notes, receipt_photo_id, claim flags, purpose and claim pack ids
                  -- are insert-only. A re-pull must not wipe them.
                  RETURNING id",
                 params![
@@ -1598,6 +1598,38 @@ impl Db {
             .execute(
                 "UPDATE pending_receipt SET claim_flags = ?1, updated_at = ?2 WHERE id = ?3",
                 params![flags_json, Utc::now().timestamp(), id],
+            )
+            .await?;
+        Ok(n > 0)
+    }
+
+    /// Store the purpose. `None` clears it. Does not change the B22 claim flags.
+    pub async fn update_pending_receipt_purpose(
+        &self,
+        id: i64,
+        purpose: Option<&str>,
+    ) -> Result<bool> {
+        let n = self
+            .conn
+            .execute(
+                "UPDATE pending_receipt SET purpose = ?1, updated_at = ?2 WHERE id = ?3",
+                params![purpose, Utc::now().timestamp(), id],
+            )
+            .await?;
+        Ok(n > 0)
+    }
+
+    /// Store the purpose. `None` clears it. Does not change the B22 claim flags.
+    pub async fn update_transaction_purpose(
+        &self,
+        id: i64,
+        purpose: Option<&str>,
+    ) -> Result<bool> {
+        let n = self
+            .conn
+            .execute(
+                "UPDATE transactions SET purpose = ?1, updated_at = ?2 WHERE id = ?3",
+                params![purpose, Utc::now().timestamp(), id],
             )
             .await?;
         Ok(n > 0)

@@ -237,6 +237,11 @@ pub struct PatchBody {
     pub notes: Option<Option<String>>,
     /// Present replaces the flags. An empty array clears them. Omitted leaves them.
     pub claim_flags: Option<Vec<String>>,
+    /// Stored when `set_purpose` is true. Null or blank clears it. Flags stay as they were.
+    #[serde(default)]
+    pub purpose: Option<String>,
+    #[serde(default)]
+    pub set_purpose: bool,
 }
 
 pub async fn patch(
@@ -257,6 +262,18 @@ pub async fn patch(
             .update_transaction_notes(id, notes.as_deref())
             .await
             .map_err(internal)?;
+    }
+    if body.set_purpose {
+        let stored = claims::normalize_purpose(body.purpose.as_deref())
+            .map_err(|m| (StatusCode::BAD_REQUEST, m))?;
+        let updated = state
+            .db
+            .update_transaction_purpose(id, stored.as_deref())
+            .await
+            .map_err(internal)?;
+        if !updated {
+            return Err((StatusCode::NOT_FOUND, "transaction not found".into()));
+        }
     }
     if let Some(flags) = body.claim_flags {
         let stored = claims::normalize_claim_flags(&flags)

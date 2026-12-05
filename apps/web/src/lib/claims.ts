@@ -70,3 +70,92 @@ export function normalizeClaimFlags(flags: readonly string[]): string[] {
 export function isDualClaim(flags: readonly string[]): boolean {
   return flags.includes(CLAIM_FLAG_REMIXMIX) && flags.some(isClientFlag);
 }
+
+export const PURPOSE_PERSONAL = "Personal";
+export const PURPOSE_REMIX = "RemixMix";
+export const PURPOSE_CENCORA = "Cencora";
+
+export const PURPOSES = [PURPOSE_PERSONAL, PURPOSE_REMIX, PURPOSE_CENCORA] as const;
+
+export type PurposeName = (typeof PURPOSES)[number];
+export type PayingSide = "business" | "personal" | "unknown";
+
+const CANONICAL_ACCOUNT_TYPES = new Set([
+  "current",
+  "savings",
+  "credit_card",
+  "business_current",
+  "business_savings",
+  "business_credit_card",
+  "sipp",
+  "isa",
+  "workplace_pension",
+  "frozen_pension",
+  "trading_account",
+  "investment",
+  "premium_bonds",
+  "mortgage",
+  "tax_liability",
+  "property",
+  "receivables",
+  "multi_currency",
+]);
+
+export const SUMMARY_NOT_DECIDED = "Nothing chosen yet.";
+export const SUMMARY_NO_CLAIM = "No claim.";
+export const SUMMARY_BUSINESS = "Business expense, no claim";
+export const SUMMARY_REMIX = "Claim from RemixMix";
+export const SUMMARY_BOTH = "Claim from RemixMix and a Cencora claim. Counted once.";
+export const SUMMARY_CLIENT = "Cencora claim";
+export const SUMMARY_WAITING = "Waiting on payment account";
+
+export function payingSideOfAccount(account: {
+  account_type?: string | null;
+  display_name?: string | null;
+  custom_display_name?: string | null;
+} | null): PayingSide {
+  if (!account) return "unknown";
+  const kind = (account.account_type ?? "").trim().toLowerCase();
+  if (kind && CANONICAL_ACCOUNT_TYPES.has(kind)) {
+    return kind.startsWith("business") ? "business" : "personal";
+  }
+  const blob = `${account.display_name ?? ""} ${account.custom_display_name ?? ""}`.toLowerCase();
+  if (blob.includes("tide") || blob.includes("capital on tap") || blob.includes("capitalontap")) {
+    return "business";
+  }
+  return "personal";
+}
+
+export function payingSideOfReceipt(input: {
+  linked: boolean;
+  linkedBusiness?: boolean | null;
+  paymentKind?: string | null;
+  accountScope?: string | null;
+}): PayingSide {
+  if (input.linked) {
+    if (input.linkedBusiness == null) return "unknown";
+    return input.linkedBusiness ? "business" : "personal";
+  }
+  const kind = (input.paymentKind ?? "").trim().toLowerCase();
+  if (kind === "" || kind === "unknown") return "unknown";
+  if (kind === "cash") return "personal";
+  if (kind === "account") {
+    const scope = (input.accountScope ?? "").trim().toLowerCase();
+    if (scope === "business") return "business";
+    if (scope === "personal") return "personal";
+    return "unknown";
+  }
+  return "unknown";
+}
+
+export function deriveClaimSummary(purpose: string | null | undefined, paying: PayingSide): string {
+  if (purpose !== PURPOSE_PERSONAL && purpose !== PURPOSE_REMIX && purpose !== PURPOSE_CENCORA) {
+    return SUMMARY_NOT_DECIDED;
+  }
+  if (purpose === PURPOSE_PERSONAL) return SUMMARY_NO_CLAIM;
+  if (paying === "unknown") return SUMMARY_WAITING;
+  if (purpose === PURPOSE_REMIX && paying === "business") return SUMMARY_BUSINESS;
+  if (purpose === PURPOSE_REMIX) return SUMMARY_REMIX;
+  if (paying === "personal") return SUMMARY_BOTH;
+  return SUMMARY_CLIENT;
+}
