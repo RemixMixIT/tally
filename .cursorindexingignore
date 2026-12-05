@@ -1,0 +1,7 @@
+apps/api/target/
+apps/api/.cargo-home/
+apps/web/node_modules/
+apps/web/dist/
+data/
+*.log
+__pycache__/
