@@ -1,4 +1,6 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
+import { FreshnessPill } from "@/components/FreshnessPill";
+import { headlineCount, type StaleHoldingsSummary } from "@/lib/staleHoldings";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { formatGbp } from "@/lib/format";
@@ -54,6 +56,11 @@ function RetirementPage() {
     queryFn: () => api.get<{ retirement: RetirementReport }>("/api/retirement"),
   });
   const r = q.data?.retirement;
+  const stale = useQuery({
+    queryKey: ["stale-holdings"],
+    queryFn: () => api.get<StaleHoldingsSummary>("/api/stale-holdings"),
+  });
+  const staleCount = headlineCount(stale.data);
 
   return (
     <div className="p-8 md:p-12 space-y-8 max-w-[1100px]">
@@ -68,6 +75,9 @@ function RetirementPage() {
           month annualised against the SIPP ~13% and FX ~30% planning rates. Forecasts on the
           other page compound a pot — that is a different model.
         </p>
+        {staleCount != null && (
+          <p className="text-sm mt-3 font-semibold">{staleCount} stale</p>
+        )}
       </header>
 
       {q.isError && (
@@ -129,6 +139,7 @@ function RetirementPage() {
                     className="font-medium hover:text-green"
                   >
                     {b.name}
+                    <FreshnessPill label={b.freshness?.label} />
                   </Link>
                   <p className="text-[11px] text-mid">{b.valuation_date ?? "no valuation"}</p>
                 </td>

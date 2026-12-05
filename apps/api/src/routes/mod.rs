@@ -286,6 +286,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/retirement", get(api::finance::retirement))
         .route(
+            "/stale-holdings",
+            get(api::finance::stale_holdings).patch(api::finance::update_stale_holdings),
+        )
+        .route(
             "/valuation-feed/import",
             post(api::finance::import_valuation_feed),
         )

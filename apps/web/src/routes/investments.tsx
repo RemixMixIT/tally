@@ -16,6 +16,13 @@ import { invalidatePortfolio } from "@/lib/portfolio-queries";
 import { SymbolCombobox, type SymbolHit } from "@/components/SymbolCombobox";
 import { PortfolioChart } from "@/components/PortfolioChart";
 import type { ItemHolding, RegisterHoldingGroup } from "@/types/api";
+import { FreshnessPill } from "@/components/FreshnessPill";
+import {
+  brokerFlagLabel,
+  headlineCount,
+  itemFlagLabel,
+  type StaleHoldingsSummary,
+} from "@/lib/staleHoldings";
 
 export const Route = createFileRoute("/investments")({ component: InvestmentsPage });
 
@@ -62,6 +69,11 @@ function InvestmentsPage() {
     queryKey: ["register-holdings"],
     queryFn: () => api.get<{ groups: RegisterHoldingGroup[] }>("/api/register-holdings"),
   });
+  const stale = useQuery({
+    queryKey: ["stale-holdings"],
+    queryFn: () => api.get<StaleHoldingsSummary>("/api/stale-holdings"),
+  });
+  const staleCount = headlineCount(stale.data);
   const netWorth = useQuery({
     queryKey: ["holdings-net-worth"],
     queryFn: () =>
@@ -121,6 +133,11 @@ function InvestmentsPage() {
             Batty feed and are not copied into the broker book, so net worth
             counts them once.
           </p>
+          {staleCount != null && (
+            <p className="text-sm mt-3">
+              <span className="font-semibold">{staleCount} stale</span>
+            </p>
+          )}
         </div>
         <button
           className="btn-secondary"
@@ -202,10 +219,18 @@ function InvestmentsPage() {
         {showAddBroker && <AddBrokerForm onDone={() => setShowAddBroker(false)} />}
         <div className="grid sm:grid-cols-2 md:grid-cols-3 gap-3">
           {brokers.data?.brokers.map((b) => (
-            <BrokerCard key={b.id} broker={b} />
+            <BrokerCard
+              key={b.id}
+              broker={b}
+              flag={brokerFlagLabel(stale.data, b.id)}
+            />
           ))}
           {(register.data?.groups ?? []).map((g) => (
-            <RegisterAccountCard key={`reg-${g.item.id}`} group={g} />
+            <RegisterAccountCard
+              key={`reg-${g.item.id}`}
+              group={g}
+              flag={itemFlagLabel(stale.data, g.item.id)}
+            />
           ))}
           {!brokers.data?.brokers.length && !hasRegisterHoldings && (
             <p className="text-sm text-mid col-span-full">
@@ -281,7 +306,13 @@ function InvestmentsPage() {
   );
 }
 
-function RegisterAccountCard({ group }: { group: RegisterHoldingGroup }) {
+function RegisterAccountCard({
+  group,
+  flag,
+}: {
+  group: RegisterHoldingGroup;
+  flag: string | null;
+}) {
   const navigate = useNavigate();
   return (
     <button
@@ -294,7 +325,10 @@ function RegisterAccountCard({ group }: { group: RegisterHoldingGroup }) {
         })
       }
     >
-      <p className="font-extrabold tracking-tight">{group.item.name}</p>
+      <p className="font-extrabold tracking-tight">
+        {group.item.name}
+        <FreshnessPill label={flag} />
+      </p>
       <p className="text-[10px] uppercase tracking-widest text-mid mt-1">
         {group.item.item_type} · Batty feed
       </p>
@@ -303,7 +337,7 @@ function RegisterAccountCard({ group }: { group: RegisterHoldingGroup }) {
   );
 }
 
-function BrokerCard({ broker }: { broker: Broker }) {
+function BrokerCard({ broker, flag }: { broker: Broker; flag: string | null }) {
   const qc = useQueryClient();
   const del = useMutation({
     mutationFn: () => api.delete(`/api/brokers/${broker.id}`),
@@ -315,7 +349,10 @@ function BrokerCard({ broker }: { broker: Broker }) {
   return (
     <div className="card p-4 flex items-center justify-between">
       <div>
-        <p className="font-extrabold tracking-tight">{broker.name}</p>
+        <p className="font-extrabold tracking-tight">
+          {broker.name}
+          <FreshnessPill label={flag} />
+        </p>
         <p className="text-[10px] uppercase tracking-widest text-mid mt-1">
           {broker.kind} · {broker.currency}
         </p>

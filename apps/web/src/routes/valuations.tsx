@@ -16,6 +16,9 @@ import {
   type ItemClass,
 } from "@/lib/finance";
 import type { FinancialItemRow } from "@/types/api";
+import { FreshnessPill } from "@/components/FreshnessPill";
+import { headlineCount, STALE_LIST_ROUTE } from "@/lib/staleHoldings";
+import type { StaleHoldingsSummary } from "@/lib/staleHoldings";
 
 export const Route = createFileRoute("/valuations")({ component: AssetsPage });
 
@@ -26,6 +29,11 @@ function AssetsPage() {
     queryFn: () =>
       api.get<{ items: FinancialItemRow[] }>("/api/financial-items"),
   });
+  const stale = useQuery({
+    queryKey: ["stale-holdings"],
+    queryFn: () => api.get<StaleHoldingsSummary>("/api/stale-holdings"),
+  });
+  const staleCount = headlineCount(stale.data);
 
   const [classFilter, setClassFilter] = useState("");
   const [ownerFilter, setOwnerFilter] = useState("");
@@ -67,6 +75,13 @@ function AssetsPage() {
             are not bank feeds. Forecasts stay on a separate screen and never
             mix into actuals.
           </p>
+          {staleCount != null && (
+            <p className="text-sm mt-3">
+              <Link to={STALE_LIST_ROUTE} className="font-semibold hover:text-green">
+                {staleCount} stale
+              </Link>
+            </p>
+          )}
         </div>
         <div className="flex gap-2 shrink-0">
           <Link to="/net-worth" className="btn-secondary">
@@ -189,6 +204,7 @@ function AssetsPage() {
                         <AlertTriangle className="size-3" /> Unreconciled
                       </span>
                     )}
+                    <FreshnessPill label={row.freshness?.label} />
                   </td>
                   <td className="px-4 py-3 text-mid">
                     {i.is_liability === 1

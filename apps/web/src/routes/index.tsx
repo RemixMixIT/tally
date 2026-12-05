@@ -6,6 +6,7 @@ import { accountTypeLabel } from "@/lib/account-types";
 import type { Consent } from "@/types/api";
 import { PortfolioChart } from "@/components/PortfolioChart";
 import { holdingCostGbp } from "@/lib/finance";
+import { headlineCount, STALE_LIST_ROUTE, type StaleHoldingsSummary } from "@/lib/staleHoldings";
 import { transferCategoryIds } from "@/lib/categories";
 import type { RegisterHoldingGroup } from "@/types/api";
 import {
@@ -104,6 +105,11 @@ function Dashboard() {
         };
       }>("/api/net-worth"),
   });
+  const stale = useQuery({
+    queryKey: ["stale-holdings"],
+    queryFn: () => api.get<StaleHoldingsSummary>("/api/stale-holdings"),
+  });
+  const staleCount = headlineCount(stale.data);
 
   const spendSeries = useQuery({
     queryKey: ["spend-series", categories.data?.categories.map((c) => c.id).join(",")],
@@ -347,6 +353,14 @@ function Dashboard() {
           >
             Explanation <ArrowRight className="size-4" />
           </Link>
+          {staleCount != null && (
+            <Link
+              to={STALE_LIST_ROUTE}
+              className="text-sm font-semibold hover:text-green inline-flex items-center gap-1 mt-2"
+            >
+              {staleCount} stale <ArrowRight className="size-4" />
+            </Link>
+          )}
         </section>
 
         {/* Accounts count tile */}

@@ -461,6 +461,7 @@ export interface RetirementBook {
   capital_gbp: number | null;
   valuation_date: string | null;
   this_month: RetirementMonthPnl;
+  freshness?: import("@/lib/staleHoldings").ItemFreshness | null;
 }
 
 export interface RetirementMonth {
@@ -502,4 +503,5 @@ export interface FinancialItemRow {
   counted_gbp: number | null;
   counted_source: string | null;
   unreconciled: UnreconciledLine | null;
+  freshness?: import("@/lib/staleHoldings").ItemFreshness | null;
 }

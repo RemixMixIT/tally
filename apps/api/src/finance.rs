@@ -443,7 +443,10 @@ pub struct NetWorthReport {
     pub unreconciled: Vec<UnreconciledLine>,
 }
 
-fn latest_snapshot_as_of<'a>(
+/// Latest snapshot for an item on or before `as_of` (or the latest overall when `as_of` is
+/// none). Greatest `valuation_date`, then greatest id. This is the date the stale-holding
+/// flag reads. `Db::list_valuations` uses the same order (`valuation_date DESC, id DESC`).
+pub fn latest_snapshot_as_of<'a>(
     snapshots: &'a [SnapshotView],
     item_id: i64,
     as_of: Option<&str>,
@@ -1163,5 +1166,21 @@ mod tests {
         let then = compute_net_worth(&world, Some("2026-01-01"));
         assert!((then.assets_gbp - 13_005.32).abs() < 1e-6);
         assert!((then.liabilities_gbp - 500.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn latest_snapshot_picks_greatest_date_then_id() {
+        let snaps = vec![
+            snap(1, 7, "2026-09-02", 1.0),
+            snap(3, 7, "2026-09-09", 1.0),
+            snap(2, 7, "2026-09-09", 9.0),
+            snap(4, 8, "2026-12-04", 1.0),
+        ];
+        let latest = latest_snapshot_as_of(&snaps, 7, None).unwrap();
+        assert_eq!(latest.id, 3);
+        assert_eq!(latest.valuation_date, "2026-09-09");
+        let as_of = latest_snapshot_as_of(&snaps, 7, Some("2026-09-02")).unwrap();
+        assert_eq!(as_of.id, 1);
+        assert!(latest_snapshot_as_of(&snaps, 9, None).is_none());
     }
 }

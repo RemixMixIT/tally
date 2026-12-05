@@ -37,6 +37,7 @@ mod retirement;
 mod routes;
 mod rules;
 mod scheduler;
+mod stale_holdings;
 mod session_store;
 mod valuation_feed;
 mod vanquis;

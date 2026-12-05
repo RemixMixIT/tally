@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { formatGbp } from "@/lib/format";
 import { classLabel } from "@/lib/finance";
+import { headlineCount, STALE_LIST_ROUTE, type StaleHoldingsSummary } from "@/lib/staleHoldings";
 import type { NetWorthReport } from "@/types/api";
 import {
   ResponsiveContainer,
@@ -37,6 +38,11 @@ function NetWorthPage() {
 
   const r = nw.data?.net_worth;
   const rules = expl.data?.rules ?? [];
+  const stale = useQuery({
+    queryKey: ["stale-holdings"],
+    queryFn: () => api.get<StaleHoldingsSummary>("/api/stale-holdings"),
+  });
+  const staleCount = headlineCount(stale.data);
 
   return (
     <div className="p-8 md:p-12 space-y-8 max-w-[1100px]">
@@ -50,6 +56,13 @@ function NetWorthPage() {
           investment portfolio. Forecasts, inactive items, and transactions are excluded.
           Bank and broker figures are the latest available balances.
         </p>
+        {staleCount != null && (
+          <p className="text-sm mt-3">
+            <Link to={STALE_LIST_ROUTE} className="font-semibold hover:text-green">
+              {staleCount} stale
+            </Link>
+          </p>
+        )}
       </header>
 
       <section className="grid md:grid-cols-3 gap-4 fade-in-1">

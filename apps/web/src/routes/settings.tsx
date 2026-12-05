@@ -40,6 +40,7 @@ function SettingsPage() {
         </p>
       </section>
 
+      <StaleHoldingsSection />
       <EmailReceiptsSection />
       <TwoFactorSection enrolled={!!me.data?.totp_enrolled} />
       <TelegramSection />
@@ -48,6 +49,61 @@ function SettingsPage() {
       <RulesSection />
       <McpConnectSection />
     </div>
+  );
+}
+
+function StaleHoldingsSection() {
+  const qc = useQueryClient();
+  const stale = useQuery({
+    queryKey: ["stale-holdings"],
+    queryFn: () =>
+      api.get<{
+        enabled: boolean;
+        thresholds: {
+          sipp_days: number;
+          trading_days: number;
+          isa_days: number;
+          property_days: number;
+          crowdcube_days: number;
+          pension_days: number;
+          other_days: number;
+        };
+      }>("/api/stale-holdings"),
+  });
+  const toggle = useMutation({
+    mutationFn: (enabled: boolean) => api.patch("/api/stale-holdings", { enabled }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["stale-holdings"] });
+      qc.invalidateQueries({ queryKey: ["financial-items"] });
+      qc.invalidateQueries({ queryKey: ["retirement"] });
+    },
+  });
+  const t = stale.data?.thresholds;
+  const on = stale.data?.enabled !== false;
+  return (
+    <section className="card p-6 space-y-3 fade-in-1">
+      <h2 className="text-lg font-semibold">Stale holdings</h2>
+      <p className="text-sm text-mid">
+        Flags a valuation when its latest snapshot is older than the class threshold.
+        Insurance and protection stay unflagged. Switching this off hides the flag.
+      </p>
+      <label className="flex items-center gap-2 text-sm">
+        <input
+          type="checkbox"
+          checked={!!stale.data?.enabled}
+          disabled={stale.isLoading || toggle.isPending}
+          onChange={(e) => toggle.mutate(e.target.checked)}
+        />
+        Show the stale flag
+      </label>
+      {on && t && (
+        <p className="text-xs text-mid">
+          Days: SIPP {t.sipp_days}, FX and trading {t.trading_days}, ISA {t.isa_days}, property{" "}
+          {t.property_days}, Crowdcube {t.crowdcube_days}, other pensions {t.pension_days}, everything
+          else {t.other_days}.
+        </p>
+      )}
+    </section>
   );
 }
 

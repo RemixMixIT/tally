@@ -1,4 +1,11 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
+import { FreshnessPill } from "@/components/FreshnessPill";
+import {
+  accountFeedLabel,
+  headlineCount,
+  STALE_LIST_ROUTE,
+  type StaleHoldingsSummary,
+} from "@/lib/staleHoldings";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 import { ArrowUpRight, Check, Landmark, ListFilter } from "lucide-react";
@@ -61,6 +68,11 @@ function ReviewPage() {
     queryFn: () =>
       api.get<ReviewResponse>("/api/transactions/review?limit=500"),
   });
+  const stale = useQuery({
+    queryKey: ["stale-holdings"],
+    queryFn: () => api.get<StaleHoldingsSummary>("/api/stale-holdings"),
+  });
+  const staleCount = headlineCount(stale.data);
 
   const apply = useMutation({
     mutationFn: () =>
@@ -138,6 +150,13 @@ function ReviewPage() {
             here until you pick a category. Transfer asks which account the
             other leg is on, then pairs it or waits for that feed.
           </p>
+          {staleCount != null && (
+            <p className="text-sm mt-3">
+              <Link to={STALE_LIST_ROUTE} className="font-semibold hover:text-green">
+                {staleCount} stale
+              </Link>
+            </p>
+          )}
         </div>
         <button
           className="btn-primary"
@@ -248,6 +267,7 @@ function ReviewPage() {
                     >
                       <Landmark className="size-3.5 shrink-0 text-green" />
                       <span className="truncate">{accountLabel(acct)}</span>
+                      <FreshnessPill label={accountFeedLabel(stale.data, t.account_id)} />
                     </span>
                     <span
                       className={`mono font-semibold text-right ${

@@ -93,6 +93,8 @@ pub async fn list_items(
         items.retain(|i| (i.is_active == 1) == a);
     }
 
+    let (stale_on, stale_thresholds) = stale_config(&state.db).await?;
+    let stale_today = chrono::Utc::now().date_naive();
     let world = state.db.load_finance_world().await.map_err(internal)?;
     let report = finance::compute_net_worth(&world, None);
     let counted_by: std::collections::HashMap<i64, &finance::CountedLine> = report
@@ -115,14 +117,34 @@ pub async fn list_items(
             .map_err(internal)?
             .into_iter()
             .next();
+        let freshness = if stale_on {
+            Some(crate::stale_holdings::classify_item(
+                &crate::stale_holdings::ItemRef {
+                    name: &item.name,
+                    class: &item.class,
+                    item_type: &item.item_type,
+                    is_active: item.is_active == 1,
+                    latest_snapshot_date: latest.as_ref().map(|v| v.valuation_date.as_str()),
+                    feed_stalled: false,
+                },
+                &stale_thresholds,
+                stale_today,
+            ))
+        } else {
+            None
+        };
         let counted = counted_by.get(&item.id);
-        out.push(json!({
+        let mut row = json!({
             "item": item,
             "latest_valuation": latest,
             "counted_gbp": counted.map(|c| c.gbp_value),
             "counted_source": counted.map(|c| c.source.clone()),
             "unreconciled": unrec_by.get(&item.id),
-        }));
+        });
+        if let Some(freshness) = freshness {
+            row["freshness"] = serde_json::to_value(&freshness).map_err(internal)?;
+        }
+        out.push(row);
     }
     Ok(Json(json!({
         "items": out,
@@ -904,7 +926,35 @@ pub async fn retirement(
     let snaps = state.db.list_all_valuations().await.map_err(internal)?;
     let as_of = chrono::Utc::now().date_naive();
     let report = crate::retirement::build_report(&items, &snaps, as_of);
-    Ok(Json(json!({ "retirement": report })))
+    let (stale_on, stale_thresholds) = stale_config(&state.db).await?;
+    let mut body = serde_json::to_value(&report).map_err(internal)?;
+    if stale_on {
+        if let Some(books) = body.get_mut("books").and_then(|b| b.as_array_mut()) {
+            for book in books {
+                let Some(id) = book.get("id").and_then(|v| v.as_i64()) else {
+                    continue;
+                };
+                let Some(item) = items.iter().find(|i| i.id == id) else {
+                    continue;
+                };
+                let date = book.get("valuation_date").and_then(|v| v.as_str());
+                let freshness = crate::stale_holdings::classify_item(
+                    &crate::stale_holdings::ItemRef {
+                        name: &item.name,
+                        class: &item.class,
+                        item_type: &item.item_type,
+                        is_active: item.is_active == 1,
+                        latest_snapshot_date: date,
+                        feed_stalled: false,
+                    },
+                    &stale_thresholds,
+                    as_of,
+                );
+                book["freshness"] = serde_json::to_value(&freshness).map_err(internal)?;
+            }
+        }
+    }
+    Ok(Json(json!({ "retirement": body })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -922,6 +972,213 @@ pub async fn import_valuation_feed(
         .await
         .map_err(http_err)?;
     Ok(Json(json!({ "report": report })))
+}
+
+async fn stale_config(
+    db: &crate::db::Db,
+) -> Result<(bool, crate::stale_holdings::Thresholds), (StatusCode, String)> {
+    let enabled_raw = db
+        .get_setting(crate::stale_holdings::SETTING_ENABLED)
+        .await
+        .map_err(internal)?;
+    let thresholds_raw = db
+        .get_setting(crate::stale_holdings::SETTING_THRESHOLDS)
+        .await
+        .map_err(internal)?;
+    let thresholds = match thresholds_raw.as_deref() {
+        Some(raw) => crate::stale_holdings::thresholds_from_json(raw),
+        None => crate::stale_holdings::default_thresholds(),
+    };
+    Ok((
+        crate::stale_holdings::enabled_from_setting(enabled_raw.as_deref()),
+        thresholds,
+    ))
+}
+
+fn snapshot_views(snaps: &[crate::models::ValuationSnapshot]) -> Vec<finance::SnapshotView> {
+    snaps
+        .iter()
+        .map(|s| finance::SnapshotView {
+            id: s.id,
+            financial_item_id: s.financial_item_id,
+            valuation_date: s.valuation_date.clone(),
+            native_value: s.native_value,
+            currency: s.currency.clone(),
+            gbp_value: s.gbp_value,
+            confidence: s.confidence.clone(),
+            source_type: s.source_type.clone(),
+        })
+        .collect()
+}
+
+pub async fn stale_holdings(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let (enabled, thresholds) = stale_config(&state.db).await?;
+    if !enabled {
+        return Ok(Json(json!({
+            "enabled": false,
+            "thresholds": thresholds,
+            "count": 0,
+            "stale_count": 0,
+            "feed_stalled_count": 0,
+            "items": [],
+            "feeds": [],
+        })));
+    }
+
+    let today = chrono::Utc::now().date_naive();
+    let as_of_unix = chrono::Utc::now().timestamp();
+    let items = state.db.list_financial_items().await.map_err(internal)?;
+    let snaps = state.db.list_all_valuations().await.map_err(internal)?;
+    let views = snapshot_views(&snaps);
+    let mut rows = Vec::new();
+    let mut states = Vec::new();
+    for item in &items {
+        let latest = finance::latest_snapshot_as_of(&views, item.id, None);
+        let freshness = crate::stale_holdings::classify_item(
+            &crate::stale_holdings::ItemRef {
+                name: &item.name,
+                class: &item.class,
+                item_type: &item.item_type,
+                is_active: item.is_active == 1,
+                latest_snapshot_date: latest.map(|s| s.valuation_date.as_str()),
+                feed_stalled: false,
+            },
+            &thresholds,
+            today,
+        );
+        states.push(freshness.state);
+        rows.push(json!({
+            "financial_item_id": item.id,
+            "class": item.class,
+            "item_type": item.item_type,
+            "is_active": item.is_active == 1,
+            "state": freshness.state,
+            "label": freshness.label,
+            "days_since_snapshot": freshness.days_since_snapshot,
+            "threshold_days": freshness.threshold_days,
+            "latest_snapshot_date": freshness.latest_snapshot_date,
+            "reason": freshness.reason,
+        }));
+    }
+    let stale_count = crate::stale_holdings::headline_count(states);
+
+    let consents = state.db.list_consents().await.map_err(internal)?;
+    let accounts = state.db.list_all_enabled_accounts().await.map_err(internal)?;
+    let brokers = state.db.list_brokers().await.map_err(internal)?;
+    let holdings = state.db.list_holdings().await.map_err(internal)?;
+    let mut feeds = Vec::new();
+    for consent in &consents {
+        let stalled = crate::stale_holdings::bank_feed_stalled(&crate::stale_holdings::BankFeedRef {
+            enabled: consent.enabled == 1,
+            last_sync_status: consent.last_sync_status.as_deref(),
+            last_sync_unix: consent.last_sync_at,
+            consent_expires_unix: consent.consent_expires_at,
+            as_of_unix,
+        });
+        let state = if stalled {
+            crate::stale_holdings::FreshnessState::FeedStalled
+        } else {
+            crate::stale_holdings::FreshnessState::Fresh
+        };
+        let account_ids: Vec<i64> = accounts
+            .iter()
+            .filter(|a| a.consent_id == Some(consent.id))
+            .map(|a| a.id)
+            .collect();
+        feeds.push(json!({
+            "kind": "bank",
+            "id": consent.id,
+            "account_ids": account_ids,
+            "state": state,
+            "label": state.label(),
+            "reason": if stalled { "feed_stopped" } else { "feed_running" },
+        }));
+    }
+    for broker in &brokers {
+        let broker_holdings: Vec<_> = holdings
+            .iter()
+            .filter(|h| h.broker_id == broker.id && h.enabled == 1)
+            .collect();
+        let latest_synced = broker_holdings.iter().filter_map(|h| h.last_synced_at).max();
+        let stalled = crate::stale_holdings::broker_feed_stalled(&crate::stale_holdings::BrokerFeedRef {
+            enabled: broker.enabled == 1,
+            holding_count: broker_holdings.len() as i64,
+            latest_synced_unix: latest_synced,
+            as_of_unix,
+        });
+        let state = if stalled {
+            crate::stale_holdings::FreshnessState::FeedStalled
+        } else {
+            crate::stale_holdings::FreshnessState::Fresh
+        };
+        feeds.push(json!({
+            "kind": "broker",
+            "id": broker.id,
+            "account_ids": [],
+            "state": state,
+            "label": state.label(),
+            "reason": if stalled { "feed_stopped" } else { "feed_running" },
+        }));
+    }
+    let feed_stalled_count = feeds
+        .iter()
+        .filter(|f| f["state"].as_str() == Some("feed_stalled"))
+        .count() as i64;
+
+    Ok(Json(json!({
+        "enabled": true,
+        "thresholds": thresholds,
+        "count": stale_count,
+        "stale_count": stale_count,
+        "feed_stalled_count": feed_stalled_count,
+        "items": rows,
+        "feeds": feeds,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StalePatch {
+    pub enabled: Option<bool>,
+    pub thresholds: Option<serde_json::Value>,
+}
+
+pub async fn update_stale_holdings(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<StalePatch>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    if body.enabled.is_none() && body.thresholds.is_none() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "enabled or thresholds is required".into(),
+        ));
+    }
+    let thresholds_json = if let Some(value) = body.thresholds.as_ref() {
+        let raw = serde_json::to_string(value).map_err(internal)?;
+        crate::stale_holdings::parse_thresholds_json(&raw).map_err(|m| (StatusCode::BAD_REQUEST, m))?;
+        Some(raw)
+    } else {
+        None
+    };
+    if let Some(on) = body.enabled {
+        state
+            .db
+            .set_setting(
+                crate::stale_holdings::SETTING_ENABLED,
+                crate::stale_holdings::enabled_setting_value(on),
+            )
+            .await
+            .map_err(internal)?;
+    }
+    if let Some(raw) = thresholds_json {
+        state
+            .db
+            .set_setting(crate::stale_holdings::SETTING_THRESHOLDS, &raw)
+            .await
+            .map_err(internal)?;
+    }
+    stale_holdings(State(state)).await
 }
 
 #[cfg(test)]
