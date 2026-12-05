@@ -1,7 +1,7 @@
 //! Pending-receipt claim flags.
 //!
 //! GET   /api/pending-receipts
-//! PATCH /api/pending-receipts/{id}  { claim_flags: ["RemixMix", "Client-X"] }
+//! PATCH /api/pending-receipts/{id}  { claim_flags: ["RemixMix", "Cencora"] }
 //!
 //! Transaction flags use PATCH /api/transactions/{id} with the same array.
 //! Creating a pending receipt is the receipt module (B4–B6), not this route.
@@ -180,7 +180,7 @@ fn internal<E: std::fmt::Display>(e: E) -> (StatusCode, String) {
 pub(crate) fn pack_json(pack: &crate::claim_packs::ClaimPack) -> Value {
     json!({
         "id": pack.id,
-        "party": pack.party,
+        "party": crate::claims::party_label(&pack.party),
         "created_at": pack.created_at,
         "total_cents": pack.total_cents,
         "total": pack.total,

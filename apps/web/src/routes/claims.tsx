@@ -5,6 +5,7 @@ import { ClaimFlagToggles } from "@/components/ClaimFlagToggles";
 import { AddManualExpense } from "@/components/ManualExpenseForm";
 import { TripClaimWizard } from "@/components/TripClaimWizard";
 import { api } from "@/lib/api";
+import { partyLabel } from "@/lib/claims";
 import { formatDate, formatMoney } from "@/lib/format";
 
 export const Route = createFileRoute("/claims")({
@@ -47,7 +48,8 @@ function ClaimsPage() {
         </p>
         <h1 className="text-2xl font-extrabold tracking-tight">Claim flags</h1>
         <p className="text-sm text-mid mt-2 max-w-xl">
-          Mark RemixMix, Client-X, or both. A bank transaction is marked from{" "}
+          Choose Not claiming, or RemixMix and/or Cencora. Nothing chosen means not
+          yet decided. A bank transaction is marked from{" "}
           <Link to="/transactions" className="underline">
             Transactions
           </Link>
@@ -165,7 +167,7 @@ function ClaimPacks() {
           <h2 className="text-lg font-extrabold">Claim packs</h2>
           <p className="text-sm text-mid mt-1 max-w-xl">
             Prepares amount, date, supplier, category and the receipt link.
-            RemixMix is one pack. Client-X is another. A dual claim is on both,
+            RemixMix is one pack. Cencora is another. A dual claim is on both,
             with two pack ids, and the source total still counts it once.
           </p>
         </div>
@@ -189,7 +191,7 @@ function ClaimPacks() {
       )}
       {!packs.isLoading && rows.length === 0 && (
         <div className="card p-5 text-sm text-mid">
-          No packs yet. Mark RemixMix, Client-X, or both, then prepare packs.
+          No packs yet. Mark RemixMix, Cencora, or both, then prepare packs.
         </div>
       )}
       <ul className="space-y-4">
@@ -197,8 +199,8 @@ function ClaimPacks() {
           <li key={pack.id} className="card p-4">
             <div className="flex flex-wrap items-baseline justify-between gap-2 mb-3">
               <div>
-                <span className={pack.party === "RemixMix" ? "pill-green" : "pill-orange"}>
-                  {pack.kind === "trip" ? pack.client_name || "Trip" : pack.party}
+                <span className={partyLabel(pack.party) === "RemixMix" ? "pill-green" : "pill-orange"}>
+                  {pack.kind === "trip" ? pack.client_name || "Trip" : partyLabel(pack.party)}
                 </span>
                 {pack.kind === "trip" && (
                   <p className="text-sm mt-1">

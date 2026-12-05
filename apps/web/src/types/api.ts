@@ -63,7 +63,7 @@ export interface Transaction {
   counterparty_name: string | null;
   category_id: number | null;
   notes: string | null;
-  /** RemixMix and/or Client-X. Both means a dual claim. */
+  /** Not claiming, RemixMix, and/or Cencora. Empty means not yet decided. */
   claim_flags?: string[];
   dual?: boolean;
   /** Extracted payee (issued-by company, fee/period stripped). */

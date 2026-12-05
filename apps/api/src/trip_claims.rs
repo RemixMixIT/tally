@@ -1,9 +1,9 @@
 //! Trip-date-range client claims.
 //!
-//! A trip pack is `kind = trip` and holds the client. Prepare packs leaves those
-//! rows alone and does not put the same item on a second Client-X pack.
-//! Deleting a draft clears the client pack id, and the Client-X flag only when
-//! this trip added it.
+//! A trip pack is `kind = trip` and holds the client claim (Cencora). Prepare
+//! packs leaves those rows alone and does not put the same item on a second
+//! Cencora pack. Deleting a draft clears the client pack id, and the client
+//! flag only when this trip added it. A stored Client-X flag is left as stored.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -219,15 +219,15 @@ fn pack_display(pack: &PackInfo) -> String {
             return name.clone();
         }
     }
-    if pack.party == CLIENT {
-        format!("Client-X ({})", pack.id)
+    if claims::is_client_party(&pack.party) {
+        format!("Cencora ({})", pack.id)
     } else {
         pack.party.clone()
     }
 }
 
 fn is_client_pack(pack: &PackInfo) -> bool {
-    pack.kind == "trip" || (pack.kind == "standard" && pack.party == CLIENT)
+    pack.kind == "trip" || (pack.kind == "standard" && claims::is_client_party(&pack.party))
 }
 
 async fn load_packs(db: &Db) -> Result<HashMap<String, PackInfo>, TripError> {
@@ -756,9 +756,10 @@ pub async fn create_trip(db: &Db, new: NewTrip) -> Result<claim_packs::ClaimPack
     tx.execute(
         "INSERT INTO claim_pack (
             id, party, created_at, kind, client_id, trip_start, trip_end, label, status
-         ) VALUES (?1, 'Client-X', ?2, 'trip', ?3, ?4, ?5, ?6, 'draft')",
+         ) VALUES (?1, ?2, ?3, 'trip', ?4, ?5, ?6, ?7, 'draft')",
         libsql::params![
             pack_id.clone(),
+            CLIENT.to_string(),
             created_at,
             client.id,
             ymd(start),
@@ -1058,8 +1059,9 @@ async fn attach_item(
     row: &ItemRow,
     remix_ids: &HashSet<String>,
 ) -> Result<(), TripError> {
-    let had_client = row.flags.iter().any(|flag| flag == CLIENT);
+    let had_client = row.flags.iter().any(|flag| claims::is_client_flag(flag));
     let mut flags = row.flags.clone();
+    flags.retain(|flag| flag != claims::NOT_CLAIMING);
     if !had_client {
         flags.push(CLIENT.to_string());
     }
@@ -1162,7 +1164,7 @@ async fn release_item(
         .flatten();
     let mut flags = claims::parse_stored(current.as_deref());
     if added {
-        flags.retain(|flag| flag != CLIENT);
+        flags.retain(|flag| !claims::is_client_flag(flag));
     }
     let stored = claims::normalize_claim_flags(&flags).unwrap_or(None);
     let now = chrono::Utc::now().timestamp();
@@ -1862,7 +1864,7 @@ mod tests {
         assert_eq!(remix_slots.1.as_deref(), Some("RemixMix-1"));
         assert_eq!(remix_slots.2.as_deref(), Some(pack.id.as_str()));
         assert!(remix_slots.0.as_deref().unwrap().contains("RemixMix"));
-        assert!(remix_slots.0.as_deref().unwrap().contains("Client-X"));
+        assert!(remix_slots.0.as_deref().unwrap().contains("Cencora"));
 
         let edited = update_trip(
             &db,
@@ -1888,7 +1890,7 @@ mod tests {
         let already_slots = slots(&db, "pending_receipt", already).await;
         assert_eq!(
             already_slots.0.as_deref(),
-            Some("[\"Client-X\"]")
+            Some("[\"Cencora\"]")
         );
         assert!(already_slots.1.is_none());
         let remix_after = slots(&db, "pending_receipt", remix).await;
@@ -1970,7 +1972,7 @@ mod tests {
         assert_eq!(trip.lines[0].source_kind, "pending_receipt");
         assert_eq!(trip.lines[0].source_id, saved.row.id);
         let txn_slots = slots(&db, "transactions", txn).await;
-        assert!(txn_slots.0.as_deref().unwrap().contains("Client-X"));
+        assert!(txn_slots.0.as_deref().unwrap().contains("Cencora"));
         assert!(
             txn_slots.1.as_deref() == Some(pack.id.as_str())
                 || txn_slots.2.as_deref() == Some(pack.id.as_str())

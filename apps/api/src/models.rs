@@ -353,7 +353,7 @@ pub struct Transaction {
     #[serde(default)]
     pub transfer_unmatchable: i64,
     pub transfer_await_account_id: Option<i64>,
-    /// JSON array of "RemixMix" and/or "Client-X". Empty when the column is null.
+    /// JSON array of claim choices. Empty when the column is null (not yet decided).
     #[serde(default)]
     pub claim_flags: Vec<String>,
     pub created_at: i64,

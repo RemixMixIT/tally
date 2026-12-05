@@ -1430,13 +1430,11 @@ impl Db {
         let txn_flags: Option<String> = txn.get(0)?;
         let txn_pack: Option<String> = txn.get(1)?;
         let txn_pack_2: Option<String> = txn.get(2)?;
-        let mut union = crate::claims::parse_stored(txn_flags.as_deref());
-        for flag in crate::claims::parse_stored(receipt_flags.as_deref()) {
-            if !union.iter().any(|existing| existing == &flag) {
-                union.push(flag);
-            }
-        }
-        let stored = crate::claims::normalize_claim_flags(&union).unwrap_or(None);
+        let stored = crate::claims::union_claim_flags(
+            &crate::claims::parse_stored(txn_flags.as_deref()),
+            &crate::claims::parse_stored(receipt_flags.as_deref()),
+        )
+        .unwrap_or(None);
         let (slot1, slot2) = if txn_pack.is_none() && txn_pack_2.is_none() {
             (receipt_pack, receipt_pack_2)
         } else {

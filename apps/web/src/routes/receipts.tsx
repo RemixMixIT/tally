@@ -1,8 +1,9 @@
-import { createFileRoute, Link } from "@tanstack/react-router";
+import { createFileRoute } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { Receipt } from "lucide-react";
 import { AddManualExpense, ManualExpenseCard } from "@/components/ManualExpenseForm";
+import { ClaimFlagToggles } from "@/components/ClaimFlagToggles";
 import { api } from "@/lib/api";
 import {
   nextRotation,
@@ -129,11 +130,8 @@ function ReceiptsPage() {
           that the scan missed. Click a thumbnail to open the full receipt beside
           the fields, then zoom, pan, or rotate it while you type. Save stores your
           values, keeps the original OCR text, and matches a card payment straight
-          away: exact amount, within 3 days. Claim flags stay on{" "}
-          <Link to="/claims" className="underline">
-            Claims
-          </Link>
-          .
+          away: exact amount, within 3 days. Each receipt can be Not claiming, or
+          RemixMix and/or Cencora. Saving keeps an existing match and the claim choice.
         </p>
       </header>
 
@@ -383,10 +381,20 @@ function ReceiptCard({ row }: { row: PendingReceipt }) {
   const [payment, setPayment] = useState(row.payment_kind ?? "unknown");
   const [scope, setScope] = useState(row.account_scope ?? (row.source === "email" ? "business" : ""));
   const [note, setNote] = useState("");
+  const [flags, setFlags] = useState<string[]>(row.claim_flags ?? []);
   const [imageFailed, setImageFailed] = useState(false);
   const [viewerOpen, setViewerOpen] = useState(false);
   const images = receiptImagePaths(row.id);
 
+  useEffect(() => {
+    setFlags(row.claim_flags ?? []);
+  }, [row.claim_flags]);
+
+  const saveFlags = useMutation({
+    mutationFn: (claim_flags: string[]) =>
+      api.patch(`/api/pending-receipts/${row.id}`, { claim_flags }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["pending-receipts"] }),
+  });
   const save = useMutation({
     mutationFn: () =>
       api.put<SaveResult>(`/api/pending-receipts/${row.id}/details`, {
@@ -552,6 +560,16 @@ function ReceiptCard({ row }: { row: PendingReceipt }) {
               <option value="personal">Personal</option>
             </select>
           </label>
+          <div className="sm:col-span-2">
+            <ClaimFlagToggles
+              flags={flags}
+              disabled={saveFlags.isPending}
+              onChange={(claim_flags) => {
+                setFlags(claim_flags);
+                saveFlags.mutate(claim_flags);
+              }}
+            />
+          </div>
           <div className="sm:col-span-2 flex flex-wrap items-center gap-2">
             <button className="btn-cta text-sm" type="submit" disabled={save.isPending}>
               {save.isPending ? "Saving" : "Save and match"}
@@ -583,6 +601,9 @@ function ReceiptCard({ row }: { row: PendingReceipt }) {
             )}
           </div>
           {note && <p className="sm:col-span-2 text-sm">{note}</p>}
+          {saveFlags.isError && (
+            <p className="sm:col-span-2 text-xs text-orange">Could not save the claim choice.</p>
+          )}
           {save.isError && (
             <p className="sm:col-span-2 text-xs text-orange">{errorText(save.error)}</p>
           )}

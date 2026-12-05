@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
+import { ClaimFlagToggles } from "@/components/ClaimFlagToggles";
 import { AddManualExpense } from "@/components/ManualExpenseForm";
 import { api } from "@/lib/api";
 import { formatMoney } from "@/lib/format";
@@ -22,6 +23,7 @@ interface Candidate {
   account_id: number | null;
   account: string;
   evidence: { badge: string; link: string };
+  claim_flags: string[];
   selectable: boolean;
   reason: string | null;
   group: string;
@@ -158,6 +160,34 @@ export function TripClaimWizard() {
       qc.invalidateQueries({ queryKey: ["claim-packs"] });
     },
     onError: (err: { message?: string }) => setError(err.message || "Could not finalise"),
+  });
+
+  const saveFlags = useMutation({
+    mutationFn: ({ item, claim_flags }: { item: Candidate; claim_flags: string[] }) => {
+      const path =
+        item.kind === "transaction"
+          ? `/api/transactions/${item.id}`
+          : `/api/pending-receipts/${item.id}`;
+      return api.patch(path, { claim_flags });
+    },
+    onSuccess: (_result, { item, claim_flags }) => {
+      const next = { ...item, claim_flags };
+      setPicked((current) => {
+        const key = keyOf(item);
+        if (!current[key]) return current;
+        return { ...current, [key]: next };
+      });
+      qc.setQueryData(
+        ["trip-candidates", from, to, days, clientId, pack?.id ?? ""],
+        (current: CandidateList | undefined) => {
+          if (!current) return current;
+          return {
+            ...current,
+            items: current.items.map((row) => (keyOf(row) === keyOf(item) ? { ...row, claim_flags } : row)),
+          };
+        },
+      );
+    },
   });
 
   const removeDraft = useMutation({
@@ -374,6 +404,13 @@ export function TripClaimWizard() {
                           {item.evidence.link && <span className="mono ml-2">{item.evidence.link}</span>}
                         </p>
                         {item.reason && <p className="text-xs text-mid">{item.reason}</p>}
+                        <div className="mt-2">
+                          <ClaimFlagToggles
+                            flags={item.claim_flags ?? []}
+                            disabled={saveFlags.isPending}
+                            onChange={(claim_flags) => saveFlags.mutate({ item, claim_flags })}
+                          />
+                        </div>
                       </div>
                     </li>
                   );

@@ -1,6 +1,6 @@
 //! Portal claim packs.
 //!
-//! One pack per party. RemixMix is written first, then Client-X.
+//! One pack per party. RemixMix is written first, then Cencora.
 //! A dual claim is a line on both packs and stores two pack ids.
 //! The source amount stays on the transaction once.
 
@@ -164,14 +164,16 @@ fn finish_pack(id: String, party: &str, created_at: i64, lines: Vec<PackLine>) -
     }
 }
 
-/// RemixMix pack first, then Client-X. A single flag uses one pack id.
-/// A dual flag stores the RemixMix id, then the Client-X id.
+/// RemixMix pack first, then Cencora. A single flag uses one pack id.
+/// A dual flag stores the RemixMix id, then the Cencora id.
+/// A stored Client-X flag is packed as Cencora and is not rewritten here.
+/// Not claiming, and a row with nothing chosen, produce no line.
 pub fn build_packs(sources: &[ClaimSource], created_at: i64) -> PackSet {
     let mut remix_lines = Vec::new();
     let mut client_lines = Vec::new();
     for source in sources {
         let remix = source.flags.iter().any(|flag| flag == REMIXMIX);
-        let client = source.flags.iter().any(|flag| flag == CLIENT);
+        let client = source.flags.iter().any(|flag| claims::is_client_flag(flag));
         if remix {
             remix_lines.push(line_from(source));
         }
@@ -199,7 +201,7 @@ pub fn build_packs(sources: &[ClaimSource], created_at: i64) -> PackSet {
     let mut assignments = Vec::new();
     for source in sources {
         let remix = source.flags.iter().any(|flag| flag == REMIXMIX);
-        let client = source.flags.iter().any(|flag| flag == CLIENT);
+        let client = source.flags.iter().any(|flag| claims::is_client_flag(flag));
         let (claim_pack_id, claim_pack_id_2) = match (remix, client) {
             (true, true) => (remix_id.clone(), client_id.clone()),
             (true, false) => (remix_id.clone(), None),
@@ -245,7 +247,7 @@ pub fn render_csv(pack: &ClaimPack) -> String {
         out.push_str(&format!(
             "{},{},{},{},{},{},{}\n",
             csv_field(&pack.id),
-            csv_field(&pack.party),
+            csv_field(claims::party_label(&pack.party)),
             csv_field(&line.amount),
             csv_field(&line.date),
             csv_field(&line.supplier),
@@ -272,7 +274,7 @@ pub fn render_markdown(pack: &ClaimPack) -> String {
             pack.label.as_deref().unwrap_or(""),
         ));
     }
-    out.push_str(&format!("Party: {}\n\n", pack.party));
+    out.push_str(&format!("Party: {}\n\n", claims::party_label(&pack.party)));
     out.push_str("| Amount | Date | Supplier | Category | Receipt link |\n");
     out.push_str("| --- | --- | --- | --- | --- |\n");
     for line in &pack.lines {
@@ -325,7 +327,10 @@ pub async fn load_sources(db: &Db) -> Result<Vec<ClaimSource>> {
         .await?;
     while let Some(row) = rows.next().await? {
         let flags = claims::parse_stored(row.get::<Option<String>>(6)?.as_deref());
-        if !flags.iter().any(|flag| flag == REMIXMIX || flag == CLIENT) {
+        if !flags
+            .iter()
+            .any(|flag| flag == REMIXMIX || claims::is_client_flag(flag))
+        {
             continue;
         }
         sources.push(ClaimSource {
@@ -368,7 +373,10 @@ pub async fn load_sources(db: &Db) -> Result<Vec<ClaimSource>> {
     let mut rows = db.conn.query(&sql, ()).await?;
     while let Some(row) = rows.next().await? {
         let flags = claims::parse_stored(row.get::<Option<String>>(5)?.as_deref());
-        if !flags.iter().any(|flag| flag == REMIXMIX || flag == CLIENT) {
+        if !flags
+            .iter()
+            .any(|flag| flag == REMIXMIX || claims::is_client_flag(flag))
+        {
             continue;
         }
         let photo: Option<String> = row.get(4)?;
@@ -581,7 +589,7 @@ pub async fn list_saved_packs(db: &Db) -> Result<Vec<ClaimPack>> {
 }
 
 /// A trip pack already holds the client claim. Prepare packs must not put that
-/// item on a second Client-X pack. A RemixMix flag still gets a RemixMix pack.
+/// item on a second Cencora pack. A RemixMix flag still gets a RemixMix pack.
 fn without_trip_client_flags(
     sources: Vec<ClaimSource>,
     trip_ids: &std::collections::HashSet<String>,
@@ -602,7 +610,7 @@ fn without_trip_client_flags(
         if source
             .flags
             .iter()
-            .any(|flag| flag == REMIXMIX || flag == CLIENT)
+            .any(|flag| flag == REMIXMIX || claims::is_client_flag(flag))
         {
             kept.push(source);
         }
@@ -646,8 +654,60 @@ mod tests {
             "No receipt (manual entry)"
         );
         assert!(!pack_receipt_link(None, None, true).starts_with("immich:"));
-        assert_eq!(pack_receipt_link(Some("  "), None, true), MANUAL_RECEIPT_LABEL);
+        assert_eq!(
+            pack_receipt_link(Some("  "), None, true),
+            MANUAL_RECEIPT_LABEL
+        );
         assert_eq!(pack_receipt_link(None, None, false), "");
+    }
+
+    fn source(id: i64, amount: i64, flags: &[&str]) -> ClaimSource {
+        ClaimSource {
+            kind: "transaction".into(),
+            id,
+            amount_cents: amount,
+            timestamp: Some(1_700_000_000),
+            supplier: "Shop".into(),
+            category: "Travel".into(),
+            receipt_link: String::new(),
+            flags: flags.iter().map(|flag| (*flag).to_string()).collect(),
+            linked_transaction_id: None,
+            claim_pack_id: None,
+            claim_pack_id_2: None,
+        }
+    }
+
+    #[test]
+    fn dual_cencora_is_counted_once_and_not_claiming_is_left_out() {
+        let sources = vec![
+            source(1, 1000, &[REMIXMIX, CLIENT]),
+            source(2, 500, &[claims::NOT_CLAIMING]),
+            source(3, 250, &[]),
+            source(4, 800, &[claims::CLIENT_LEGACY]),
+        ];
+        let set = build_packs(&sources, 10);
+        assert_eq!(set.packs.len(), 2);
+        assert_eq!(set.packs[0].party, REMIXMIX);
+        assert_eq!(set.packs[1].party, CLIENT);
+        assert_eq!(set.packs[0].lines.len(), 1);
+        assert_eq!(set.packs[0].lines[0].source_id, 1);
+        assert_eq!(set.packs[0].total_cents, 1000);
+        let client_ids: Vec<i64> = set.packs[1]
+            .lines
+            .iter()
+            .map(|line| line.source_id)
+            .collect();
+        assert_eq!(client_ids, vec![1, 4]);
+        assert_eq!(set.packs[1].total_cents, 1800);
+        assert_eq!(set.source_total_cents(), 1000 + 800);
+        assert_ne!(
+            set.source_total_cents(),
+            set.packs[0].total_cents + set.packs[1].total_cents
+        );
+        assert!(!set.packs.iter().any(|pack| pack.party.contains("Client-X")));
+        let csv = render_csv(&set.packs[1]);
+        assert!(csv.contains(",Cencora,"));
+        assert!(!csv.contains("Client-X"));
     }
     use crate::crypto::Crypto;
     use base64::engine::general_purpose::STANDARD as B64STD;
@@ -779,7 +839,7 @@ mod tests {
         assert_eq!(set.packs[1].party, CLIENT);
         assert_ne!(set.packs[0].id, set.packs[1].id);
         assert!(set.packs[0].id.starts_with("RemixMix-"));
-        assert!(set.packs[1].id.starts_with("Client-X-"));
+        assert!(set.packs[1].id.starts_with("Cencora-"));
         assert_eq!(set.packs[0].total_cents, 1000 + 3000 + 500);
         assert_eq!(set.packs[1].total_cents, 2000 + 3000 + 500);
         assert_eq!(set.source_total_cents(), 1000 + 2000 + 3000 + 500);
@@ -848,7 +908,7 @@ mod tests {
         assert!(!remix_csv.contains("CAFE"));
 
         let client_csv = render_csv(&set.packs[1]);
-        assert!(client_csv.contains(",Client-X,"));
+        assert!(client_csv.contains(",Cencora,"));
         assert!(client_csv.contains("HOTEL"));
         assert!(client_csv.contains("20.00"));
         assert!(client_csv.contains("immich:photo-b"));
@@ -859,7 +919,7 @@ mod tests {
         assert!(remix_md.contains("Party: RemixMix"));
         assert!(remix_md.contains("immich:photo-c"));
         let client_md = render_markdown(&set.packs[1]);
-        assert!(client_md.contains("Party: Client-X"));
+        assert!(client_md.contains("Party: Cencora"));
         assert_ne!(remix_md, client_md);
 
         let saved = list_saved_packs(&db).await.unwrap();
