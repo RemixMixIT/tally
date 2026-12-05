@@ -8,6 +8,10 @@ VOLUME="${VOLUME:-tally_tally-data}"
 REMOTE="${REMOTE:-remixmix:Backups/Speed/tally}"
 STAGING="${STAGING:-/tmp/tally-unique-state}"
 ENV_FILE="${ENV_FILE:-$HOME/.config/tally-backup.env}"
+# Compose still labels the leftover rollback container as service "tally".
+# Stop and start the live container by name: the one publishing 127.0.0.1:3001.
+LIVE_CONTAINER="${LIVE_CONTAINER:-tally}"
+LIVE_PORT="${LIVE_PORT:-127.0.0.1:3001}"
 
 if [[ -f "$ENV_FILE" ]]; then
   # shellcheck disable=SC1090
@@ -31,7 +35,7 @@ fail_check() {
 on_err() {
   fail_check "${HC_TALLY_COPY_URL:-}"
   if [[ "${WAS_RUNNING:-0}" == "1" ]]; then
-    docker compose -f "$COMPOSE_DIR/docker-compose.yml" start tally || true
+    docker start "$LIVE_CONTAINER" || true
   fi
   rm -rf "$STAGING"
 }
@@ -47,9 +51,14 @@ rclone listremotes | grep -qx 'remixmix:' || {
 mkdir -p "$STAGING"
 chmod 700 "$STAGING"
 WAS_RUNNING=0
-if docker ps --format '{{.Names}}' | grep -qx tally; then
+if docker ps --format '{{.Names}}' | grep -qx "$LIVE_CONTAINER"; then
+  published="$(docker port "$LIVE_CONTAINER" 3001 2>/dev/null || true)"
+  if [[ "$published" != "$LIVE_PORT" ]]; then
+    echo "refusing to stop ${LIVE_CONTAINER}: port 3001 is '${published}', expected ${LIVE_PORT}" >&2
+    exit 1
+  fi
   WAS_RUNNING=1
-  docker compose -f "$COMPOSE_DIR/docker-compose.yml" stop tally
+  docker stop "$LIVE_CONTAINER"
 fi
 
 # receipt-files lives on this volume. Create it if a restore omitted it, and
@@ -72,7 +81,7 @@ if [[ -f "$HOME/.config/rclone/rclone.conf" ]]; then
 fi
 
 if [[ "$WAS_RUNNING" == "1" ]]; then
-  docker compose -f "$COMPOSE_DIR/docker-compose.yml" start tally
+  docker start "$LIVE_CONTAINER"
   WAS_RUNNING=0
 fi
 

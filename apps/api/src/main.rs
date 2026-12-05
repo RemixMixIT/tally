@@ -39,6 +39,7 @@ mod rules;
 mod scheduler;
 mod stale_holdings;
 mod session_store;
+mod tide_csv;
 mod valuation_feed;
 mod vanquis;
 
@@ -71,6 +72,11 @@ pub struct AppState {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // One-off command. Not a route. Returns before the server, and before any secret env is loaded.
+    if std::env::args().nth(1).as_deref() == Some("tide-csv-import") {
+        return tide_csv::cli().await;
+    }
+
     let _ = dotenvy::dotenv();
 
     tracing_subscriber::fmt()
