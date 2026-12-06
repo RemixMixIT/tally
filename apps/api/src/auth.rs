@@ -31,6 +31,7 @@ pub struct User {
     pub totp_enrolled: i64,
     pub recovery_codes_enc: Option<Vec<u8>>,
     pub recovery_codes_nonce: Option<Vec<u8>>,
+    /// 1 = full access (existing users). 0 = read-only: no write, import, delete, admin, or settings.
     pub is_admin: i64,
     pub created_at: i64,
     pub last_login_at: Option<i64>,

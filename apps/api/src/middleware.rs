@@ -4,12 +4,17 @@
 //!
 //! There is no legacy hashed-API-token path. Programmatic clients (Home Assistant, scripts)
 //! authenticate with an OIDC bearer token from the same provider that powers `/mcp`.
+//!
+//! A user with `is_admin = 0` is read-only. That is the Finance login: GET and HEAD of
+//! ordinary data, and nothing else. Existing admin users (`is_admin = 1`) are unchanged.
+//! API tokens were removed; this flag is the least-privilege route the user table has.
 
+use crate::auth::User;
 use crate::auth_backend::AuthSession;
 use crate::oidc;
 use crate::AppState;
 use axum::extract::{Request, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
 use std::sync::Arc;
@@ -21,15 +26,12 @@ pub async fn require_auth(
     next: Next,
 ) -> Result<Response, (StatusCode, &'static str)> {
     // 1) Web-UI session (axum-login) — present only after a full, post-2FA login.
-    if auth_session.user.is_some() {
-        return Ok(next.run(req).await);
+    if let Some(user) = auth_session.user.as_ref() {
+        return allow(user, req, next).await;
     }
     // 2) Queeg hub SSO cookie (same username as a Tally user). nginx already checked the grant.
-    if crate::queeg_sso::user_from_headers(state.as_ref(), req.headers())
-        .await
-        .is_some()
-    {
-        return Ok(next.run(req).await);
+    if let Some(user) = crate::queeg_sso::user_from_headers(state.as_ref(), req.headers()).await {
+        return allow(&user, req, next).await;
     }
     // 3) OIDC access token from the configured IdP, for programmatic clients.
     if let Some(cfg) = &state.oidc {
@@ -45,4 +47,81 @@ pub async fn require_auth(
         }
     }
     Err((StatusCode::UNAUTHORIZED, "not authenticated"))
+}
+
+async fn allow(
+    user: &User,
+    req: Request,
+    next: Next,
+) -> Result<Response, (StatusCode, &'static str)> {
+    if read_only_forbidden(user.is_admin, req.method(), req.uri().path()) {
+        return Err((StatusCode::FORBIDDEN, "read-only"));
+    }
+    Ok(next.run(req).await)
+}
+
+/// True when a non-admin user must be refused.
+///
+/// Admins pass through. A read-only user may GET or HEAD ordinary data, and may
+/// log out. Writes, imports, deletes, admin pages, and settings are refused.
+pub(crate) fn read_only_forbidden(is_admin: i64, method: &Method, path: &str) -> bool {
+    if is_admin != 0 {
+        return false;
+    }
+    if method == Method::POST && path == "/auth/logout" {
+        return false;
+    }
+    if method != Method::GET && method != Method::HEAD {
+        return true;
+    }
+    const BLOCKED: &[&str] = &[
+        "/admin",
+        "/consents",
+        "/auth/2fa",
+        "/api/ai/settings",
+        "/api/telegram",
+        "/api/routine",
+    ];
+    BLOCKED.iter().any(|prefix| path == *prefix || path.starts_with(&format!("{prefix}/")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admin_is_not_restricted() {
+        assert!(!read_only_forbidden(1, &Method::POST, "/api/accounts"));
+        assert!(!read_only_forbidden(1, &Method::DELETE, "/api/transactions/1"));
+        assert!(!read_only_forbidden(1, &Method::GET, "/admin"));
+        assert!(!read_only_forbidden(1, &Method::GET, "/api/ai/settings"));
+        assert!(!read_only_forbidden(1, &Method::PUT, "/api/telegram"));
+    }
+
+    #[test]
+    fn read_only_may_list_and_may_not_write() {
+        assert!(!read_only_forbidden(0, &Method::GET, "/api/accounts"));
+        assert!(!read_only_forbidden(0, &Method::GET, "/api/transactions"));
+        assert!(!read_only_forbidden(0, &Method::HEAD, "/api/bills"));
+        assert!(!read_only_forbidden(0, &Method::POST, "/auth/logout"));
+
+        assert!(read_only_forbidden(0, &Method::POST, "/api/accounts"));
+        assert!(read_only_forbidden(0, &Method::PATCH, "/api/transactions/4"));
+        assert!(read_only_forbidden(0, &Method::PUT, "/api/financial-items/1"));
+        assert!(read_only_forbidden(0, &Method::DELETE, "/api/bills/2"));
+        assert!(read_only_forbidden(0, &Method::POST, "/api/csv/commit"));
+        assert!(read_only_forbidden(0, &Method::POST, "/api/vanquis/import"));
+        assert!(read_only_forbidden(0, &Method::POST, "/api/sync"));
+        assert!(read_only_forbidden(0, &Method::POST, "/consents"));
+        assert!(read_only_forbidden(0, &Method::POST, "/auth/2fa/enrol"));
+
+        assert!(read_only_forbidden(0, &Method::GET, "/admin"));
+        assert!(read_only_forbidden(0, &Method::GET, "/consents"));
+        assert!(read_only_forbidden(0, &Method::GET, "/consents/3"));
+        assert!(read_only_forbidden(0, &Method::GET, "/api/ai/settings"));
+        assert!(read_only_forbidden(0, &Method::GET, "/api/telegram"));
+        assert!(read_only_forbidden(0, &Method::GET, "/api/telegram/test"));
+        assert!(read_only_forbidden(0, &Method::GET, "/api/routine"));
+        assert!(read_only_forbidden(0, &Method::GET, "/api/routine/fire"));
+    }
 }
