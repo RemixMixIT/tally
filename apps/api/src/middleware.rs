@@ -74,15 +74,21 @@ pub(crate) fn read_only_forbidden(is_admin: i64, method: &Method, path: &str) ->
     if method != Method::GET && method != Method::HEAD {
         return true;
     }
+    // The /api router middleware sees the path with the /api prefix already stripped.
     const BLOCKED: &[&str] = &[
         "/admin",
         "/consents",
         "/auth/2fa",
         "/api/ai/settings",
+        "/ai/settings",
         "/api/telegram",
+        "/telegram",
         "/api/routine",
+        "/routine",
     ];
-    BLOCKED.iter().any(|prefix| path == *prefix || path.starts_with(&format!("{prefix}/")))
+    BLOCKED
+        .iter()
+        .any(|prefix| path == *prefix || path.starts_with(&format!("{prefix}/")))
 }
 
 #[cfg(test)]
@@ -119,9 +125,14 @@ mod tests {
         assert!(read_only_forbidden(0, &Method::GET, "/consents"));
         assert!(read_only_forbidden(0, &Method::GET, "/consents/3"));
         assert!(read_only_forbidden(0, &Method::GET, "/api/ai/settings"));
+        assert!(read_only_forbidden(0, &Method::GET, "/ai/settings"));
         assert!(read_only_forbidden(0, &Method::GET, "/api/telegram"));
+        assert!(read_only_forbidden(0, &Method::GET, "/telegram"));
         assert!(read_only_forbidden(0, &Method::GET, "/api/telegram/test"));
+        assert!(read_only_forbidden(0, &Method::GET, "/telegram/test"));
         assert!(read_only_forbidden(0, &Method::GET, "/api/routine"));
+        assert!(read_only_forbidden(0, &Method::GET, "/routine"));
         assert!(read_only_forbidden(0, &Method::GET, "/api/routine/fire"));
+        assert!(read_only_forbidden(0, &Method::GET, "/routine/fire"));
     }
 }
