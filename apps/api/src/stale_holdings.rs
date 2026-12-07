@@ -1,8 +1,9 @@
 //! Read-only stale-holding flag.
 //!
 //! Days since each item's latest snapshot date are compared with the per-class
-//! threshold John confirmed on 5 Dec 2026. Nothing here writes items, snapshots,
-//! holdings, transactions, or any existing row.
+//! threshold John confirmed on 5 Dec 2026. A Batty-fed item past that threshold
+//! is feed stalled. A manual item past it is stale. Nothing here writes items,
+//! snapshots, holdings, transactions, or any existing row.
 //!
 //! Config lives in the existing `settings` table:
 //! - `stale_holding_enabled` — on/off switch. Absent means on.
@@ -157,7 +158,53 @@ pub struct ItemRef<'a> {
     pub is_active: bool,
     pub latest_snapshot_date: Option<&'a str>,
     /// Set when this item is itself a stopped bank or broker feed.
+    /// Valuation items leave this false. A stopped Batty valuation feed is
+    /// [`ItemRef::batty_fed`] plus the age check in [`classify_item`].
     pub feed_stalled: bool,
+    /// Latest snapshot was written by the Batty valuation feed.
+    pub batty_fed: bool,
+}
+
+/// A valuation snapshot written by the Batty feed.
+///
+/// `valuation_feed::upsert_feed_snapshot` stores
+/// [`crate::valuation_feed::FEED_SOURCE_TYPE`] (`other`) and a
+/// `source_reference` that starts with
+/// [`crate::valuation_feed::FEED_SOURCE_PREFIX`] (`batty-feed`). A manual
+/// snapshot, including source type `other` without that prefix, is not one.
+pub fn is_batty_fed_snapshot(source_type: Option<&str>, source_reference: Option<&str>) -> bool {
+    source_type == Some(crate::valuation_feed::FEED_SOURCE_TYPE)
+        && source_reference.is_some_and(|reference| {
+            reference.starts_with(crate::valuation_feed::FEED_SOURCE_PREFIX)
+        })
+}
+
+/// Past-threshold Batty-fed valuation items use feed-stalled wording.
+/// Inside the threshold, a Batty-fed item is not stalled.
+pub fn valuation_feed_stalled(batty_fed: bool, days: i64, threshold: i64) -> bool {
+    batty_fed && days >= threshold
+}
+
+/// Valuation item for [`classify_item`]. `feed_stalled` stays false; the Batty
+/// marker is taken from the latest snapshot's source, not set by hand.
+pub fn valuation_item<'a>(
+    name: &'a str,
+    class: &'a str,
+    item_type: &'a str,
+    is_active: bool,
+    latest_snapshot_date: Option<&'a str>,
+    source_type: Option<&str>,
+    source_reference: Option<&str>,
+) -> ItemRef<'a> {
+    ItemRef {
+        name,
+        class,
+        item_type,
+        is_active,
+        latest_snapshot_date,
+        feed_stalled: false,
+        batty_fed: is_batty_fed_snapshot(source_type, source_reference),
+    }
 }
 
 /// Insurance and protection stay unflagged until John maps them.
@@ -264,6 +311,16 @@ pub fn classify_item(
     };
 
     if days >= threshold {
+        if valuation_feed_stalled(item.batty_fed, days, threshold) {
+            return ItemFreshness {
+                state: FreshnessState::FeedStalled,
+                label: FreshnessState::FeedStalled.label(),
+                days_since_snapshot: Some(days),
+                threshold_days: Some(threshold),
+                latest_snapshot_date: date,
+                reason: "feed_stalled",
+            };
+        }
         ItemFreshness {
             state: FreshnessState::Stale,
             label: FreshnessState::Stale.label(),
@@ -371,6 +428,7 @@ mod tests {
             is_active: active,
             latest_snapshot_date: date,
             feed_stalled: false,
+            batty_fed: false,
         }
     }
 
@@ -497,7 +555,8 @@ mod tests {
     #[test]
     fn feed_stalled_wording_is_separate_from_stale() {
         let mut row = item("trading", "trading_account", "FX", true, Some("2026-09-06"));
-        row.feed_stalled = true;
+        assert!(!row.feed_stalled);
+        row.batty_fed = true;
         let flagged = classify_item(&row, &default_thresholds(), today());
         assert_eq!(flagged.state, FreshnessState::FeedStalled);
         assert_eq!(flagged.label, Some("feed stalled"));
@@ -506,7 +565,101 @@ mod tests {
         let aged = on("trading", "trading_account", "FX", "2026-09-06");
         assert_eq!(aged.state, FreshnessState::Stale);
         assert_eq!(aged.label, Some("stale"));
+        assert_eq!(aged.reason, "past_threshold");
         assert_ne!(aged.label, flagged.label);
+    }
+
+    #[test]
+    fn batty_fed_past_threshold_is_feed_stalled_and_within_is_fresh() {
+        let thresholds = default_thresholds();
+        let day = today();
+
+        let mut fx = item(
+            "trading",
+            "trading_account",
+            "Global Prime",
+            true,
+            Some("2026-09-09"),
+        );
+        fx.batty_fed = true;
+        assert!(!fx.feed_stalled);
+        let fx_flag = classify_item(&fx, &thresholds, day);
+        assert_eq!(fx_flag.state, FreshnessState::FeedStalled);
+        assert_eq!(fx_flag.label, Some("feed stalled"));
+        assert_eq!(fx_flag.threshold_days, Some(7));
+        assert_eq!(fx_flag.reason, "feed_stalled");
+
+        let mut sipp_old = item("pension", "sipp", "SIPP", true, Some("2026-11-28"));
+        sipp_old.batty_fed = true;
+        let sipp_old_flag = classify_item(&sipp_old, &thresholds, day);
+        assert_eq!(sipp_old_flag.days_since_snapshot, Some(7));
+        assert_eq!(sipp_old_flag.state, FreshnessState::FeedStalled);
+        assert_eq!(sipp_old_flag.label, Some("feed stalled"));
+
+        let mut sipp_new = item("pension", "sipp", "SIPP", true, Some("2026-12-04"));
+        sipp_new.batty_fed = true;
+        let sipp_new_flag = classify_item(&sipp_new, &thresholds, day);
+        assert_eq!(sipp_new_flag.state, FreshnessState::Fresh);
+        assert_eq!(sipp_new_flag.label, None);
+        assert_eq!(sipp_new_flag.reason, "within_threshold");
+
+        let manual = valuation_item(
+            "FX",
+            "trading",
+            "trading_account",
+            true,
+            Some("2026-09-06"),
+            Some("manual_estimate"),
+            None,
+        );
+        assert!(!manual.batty_fed);
+        assert!(!manual.feed_stalled);
+        let manual_flag = classify_item(&manual, &thresholds, day);
+        assert_eq!(manual_flag.state, FreshnessState::Stale);
+        assert_eq!(manual_flag.label, Some("stale"));
+
+        let from_feed = valuation_item(
+            "FX",
+            "trading",
+            "trading_account",
+            true,
+            Some("2026-09-06"),
+            Some(crate::valuation_feed::FEED_SOURCE_TYPE),
+            Some(crate::valuation_feed::FEED_SOURCE_PREFIX),
+        );
+        assert!(from_feed.batty_fed);
+        assert!(!from_feed.feed_stalled);
+        let from_feed_flag = classify_item(&from_feed, &thresholds, day);
+        assert_eq!(from_feed_flag.state, FreshnessState::FeedStalled);
+
+        let mut inactive = item(
+            "trading",
+            "trading_account",
+            "FX",
+            false,
+            Some("2026-09-06"),
+        );
+        inactive.batty_fed = true;
+        let inactive_flag = classify_item(&inactive, &thresholds, day);
+        assert_eq!(inactive_flag.state, FreshnessState::Stale);
+        assert_eq!(inactive_flag.reason, "inactive");
+
+        assert!(is_batty_fed_snapshot(
+            Some(crate::valuation_feed::FEED_SOURCE_TYPE),
+            Some(crate::valuation_feed::FEED_SOURCE_PREFIX),
+        ));
+        assert!(is_batty_fed_snapshot(
+            Some("other"),
+            Some("batty-feed:cash")
+        ));
+        assert!(!is_batty_fed_snapshot(
+            Some("manual_estimate"),
+            Some("batty-feed")
+        ));
+        assert!(!is_batty_fed_snapshot(Some("other"), None));
+        assert!(!is_batty_fed_snapshot(Some("other"), Some("portal")));
+        assert_eq!(crate::valuation_feed::FEED_SOURCE_TYPE, "other");
+        assert_eq!(crate::valuation_feed::FEED_SOURCE_PREFIX, "batty-feed");
     }
 
     #[test]

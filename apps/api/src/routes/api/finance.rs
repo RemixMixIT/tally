@@ -119,14 +119,15 @@ pub async fn list_items(
             .next();
         let freshness = if stale_on {
             Some(crate::stale_holdings::classify_item(
-                &crate::stale_holdings::ItemRef {
-                    name: &item.name,
-                    class: &item.class,
-                    item_type: &item.item_type,
-                    is_active: item.is_active == 1,
-                    latest_snapshot_date: latest.as_ref().map(|v| v.valuation_date.as_str()),
-                    feed_stalled: false,
-                },
+                &crate::stale_holdings::valuation_item(
+                    &item.name,
+                    &item.class,
+                    &item.item_type,
+                    item.is_active == 1,
+                    latest.as_ref().map(|v| v.valuation_date.as_str()),
+                    latest.as_ref().map(|v| v.source_type.as_str()),
+                    latest.as_ref().and_then(|v| v.source_reference.as_deref()),
+                ),
                 &stale_thresholds,
                 stale_today,
             ))
@@ -938,15 +939,22 @@ pub async fn retirement(
                     continue;
                 };
                 let date = book.get("valuation_date").and_then(|v| v.as_str());
+                let snap = date.and_then(|d| {
+                    snaps
+                        .iter()
+                        .filter(|s| s.financial_item_id == id && s.valuation_date == d)
+                        .max_by_key(|s| s.id)
+                });
                 let freshness = crate::stale_holdings::classify_item(
-                    &crate::stale_holdings::ItemRef {
-                        name: &item.name,
-                        class: &item.class,
-                        item_type: &item.item_type,
-                        is_active: item.is_active == 1,
-                        latest_snapshot_date: date,
-                        feed_stalled: false,
-                    },
+                    &crate::stale_holdings::valuation_item(
+                        &item.name,
+                        &item.class,
+                        &item.item_type,
+                        item.is_active == 1,
+                        date,
+                        snap.map(|s| s.source_type.as_str()),
+                        snap.and_then(|s| s.source_reference.as_deref()),
+                    ),
                     &stale_thresholds,
                     as_of,
                 );
@@ -1036,15 +1044,17 @@ pub async fn stale_holdings(
     let mut states = Vec::new();
     for item in &items {
         let latest = finance::latest_snapshot_as_of(&views, item.id, None);
+        let full = latest.and_then(|view| snaps.iter().find(|s| s.id == view.id));
         let freshness = crate::stale_holdings::classify_item(
-            &crate::stale_holdings::ItemRef {
-                name: &item.name,
-                class: &item.class,
-                item_type: &item.item_type,
-                is_active: item.is_active == 1,
-                latest_snapshot_date: latest.map(|s| s.valuation_date.as_str()),
-                feed_stalled: false,
-            },
+            &crate::stale_holdings::valuation_item(
+                &item.name,
+                &item.class,
+                &item.item_type,
+                item.is_active == 1,
+                latest.map(|s| s.valuation_date.as_str()),
+                full.map(|s| s.source_type.as_str()),
+                full.and_then(|s| s.source_reference.as_deref()),
+            ),
             &thresholds,
             today,
         );

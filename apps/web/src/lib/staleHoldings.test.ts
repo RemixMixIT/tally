@@ -43,12 +43,12 @@ const summary: StaleHoldingsSummary = {
       class: "trading",
       item_type: "trading_account",
       is_active: true,
-      state: "stale",
-      label: "stale",
+      state: "feed_stalled",
+      label: "feed stalled",
       days_since_snapshot: 90,
       threshold_days: 7,
       latest_snapshot_date: "2026-09-06",
-      reason: "past_threshold",
+      reason: "feed_stalled",
     },
     {
       financial_item_id: 3,
@@ -85,6 +85,30 @@ const summary: StaleHoldingsSummary = {
       threshold_days: null,
       latest_snapshot_date: null,
       reason: "unmapped",
+    },
+    {
+      financial_item_id: 6,
+      class: "investment",
+      item_type: "gia",
+      is_active: true,
+      state: "stale",
+      label: "stale",
+      days_since_snapshot: 100,
+      threshold_days: 90,
+      latest_snapshot_date: "2026-08-29",
+      reason: "past_threshold",
+    },
+    {
+      financial_item_id: 7,
+      class: "pension",
+      item_type: "sipp",
+      is_active: true,
+      state: "feed_stalled",
+      label: "feed stalled",
+      days_since_snapshot: 7,
+      threshold_days: 7,
+      latest_snapshot_date: "2026-11-28",
+      reason: "feed_stalled",
     },
   ],
   feeds: [
@@ -142,10 +166,18 @@ describe("stale holding flag", () => {
 
   it("flags never-valued and inactive as stale, and leaves a fresh feed-backed item blank", () => {
     expect(itemFlagLabel(summary, 1)).toBeNull();
-    expect(itemFlagLabel(summary, 2)).toBe("stale");
     expect(itemFlagLabel(summary, 3)).toBe("stale");
     expect(itemFlagLabel(summary, 4)).toBe("stale");
     expect(itemFlagLabel(summary, 5)).toBeNull();
+    expect(itemFlagLabel(summary, 6)).toBe("stale");
+  });
+
+  it("shows feed stalled for a Batty-fed item past threshold", () => {
+    expect(summary.items.find((i) => i.financial_item_id === 2)?.state).toBe("feed_stalled");
+    expect(itemFlagLabel(summary, 2)).toBe("feed stalled");
+    expect(summary.items.find((i) => i.financial_item_id === 7)?.state).toBe("feed_stalled");
+    expect(itemFlagLabel(summary, 7)).toBe("feed stalled");
+    expect(itemFlagLabel(summary, 1)).toBeNull();
   });
 
   it("uses feed stalled wording for a stopped bank or broker feed", () => {
