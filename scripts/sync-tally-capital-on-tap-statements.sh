@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
-# Copy Capital on Tap statement PDFs from Dropbox onto Speed inbound, ask Tally
+# Copy Capital on Tap statement PDFs from Google Drive onto Speed inbound, ask Tally
 # to import, then file successful drops onto OneDrive (canonical archive name).
 #
-# Drop (Windows): Dropbox\!Inbox\Documents\CapitalOnTap Statements\  (folder root only)
+# Drop: Google Drive Tally/Capital On Tap to Tally/Drop/  (folder root only; rclone remote gdrive)
 # Archive (Windows): OneDrive\Documents\Financial\CapitalOnTap Statements\
 # Archive name: YYYYMM -MonthlyStatement.pdf  (space before the hyphen; YYYYMM = period end)
 # Do not create a nested Inbox under the drop folder.
 set -euo pipefail
 
-DROP="${CAPITAL_ON_TAP_DROP:-dropbox:!Inbox/Documents/CapitalOnTap Statements}"
+DROP="${CAPITAL_ON_TAP_DROP:-gdrive:Tally/Capital On Tap to Tally/Drop}"
 ARCHIVE="${CAPITAL_ON_TAP_ARCHIVE:-onedrive:Documents/Financial/CapitalOnTap Statements}"
 INBOUND="${INBOUND:-/home/john/apps/tally/data/inbound/capital-on-tap}"
 LOG="${LOG:-/home/john/apps/rclone-tally-capital-on-tap.log}"
 
 mkdir -p "$INBOUND/inbox" "$INBOUND/archive"
 
-# PDFs in the Dropbox drop folder root only. Do not mkdir or copy a nested Inbox.
+# PDFs in the Drive drop folder root only. Do not mkdir or copy a nested Inbox.
 rclone copy "$DROP" "$INBOUND/inbox" \
   --filter "+ *.pdf" \
   --filter "- *" \

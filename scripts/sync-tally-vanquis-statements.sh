@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
-# Copy Vanquis statement PDFs from Dropbox onto Speed inbound, ask Tally to
+# Copy Vanquis statement PDFs from Google Drive onto Speed inbound, ask Tally to
 # import, then file successful drops onto OneDrive (canonical archive name).
 #
-# Drop (Windows): Dropbox\!Inbox\Documents\Vanquis Statements\  (folder root; Dropbox is the inbox)
+# Drop: Google Drive Tally/Vanquis to Tally/Drop/  (folder root only; rclone remote gdrive)
 # Archive (Windows): OneDrive\Documents\Financial\Vanquis Statements\
 # Archive name: YYYYMM -MonthlyStatement.pdf  (space before the hyphen)
 # Do not create a nested Inbox under the drop folder.
 set -euo pipefail
 
-DROP="${VANQUIS_DROP:-dropbox:!Inbox/Documents/Vanquis Statements}"
+DROP="${VANQUIS_DROP:-gdrive:Tally/Vanquis to Tally/Drop}"
 ARCHIVE="${VANQUIS_ARCHIVE:-onedrive:Documents/Financial/Vanquis Statements}"
 INBOUND="${INBOUND:-/home/john/apps/tally/data/inbound/vanquis}"
 LOG="${LOG:-/home/john/apps/rclone-tally-vanquis.log}"
 
 mkdir -p "$INBOUND/inbox" "$INBOUND/archive"
 
-# PDFs in the Dropbox drop folder root only. Do not mkdir or copy a nested Inbox.
+# PDFs in the Drive drop folder root only. Do not mkdir or copy a nested Inbox.
 rclone copy "$DROP" "$INBOUND/inbox" \
   --filter "+ *.pdf" \
   --filter "- *" \
