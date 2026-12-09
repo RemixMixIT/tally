@@ -20,6 +20,7 @@ use chrono::NaiveDate;
 use regex::Regex;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -338,16 +339,15 @@ pub fn parse_text(text: &str) -> Result<ParsedStatement, String> {
             continue;
         }
         let is_credit = row_is_credit(&type_name, &description, amount_raw);
-        let txn = ParsedTxn {
+        // Identical consecutive lines are separate charges. The dedup key
+        // distinguishes them by how many times that line has already occurred
+        // in this statement, so a re-import still matches each one.
+        transactions.push(ParsedTxn {
             date,
             description,
             amount_cents,
             is_credit,
-        };
-        if transactions.last() == Some(&txn) {
-            continue;
-        }
-        transactions.push(txn);
+        });
     }
 
     let statement_date =
@@ -423,15 +423,27 @@ fn walk_pdfs(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn provider_id(account_id: i64, t: &ParsedTxn) -> String {
-    let mut h = Sha256::new();
-    h.update(format!(
+fn dedup_identity(t: &ParsedTxn) -> String {
+    format!(
         "{}|{}|{}|{}",
         t.date.format("%Y-%m-%d"),
         t.amount_cents,
         if t.is_credit { 1 } else { 0 },
         t.description.to_ascii_lowercase()
-    ));
+    )
+}
+
+/// Occurrence 0 keeps the original key, so rows already imported from these
+/// statements still match. A later identical line in the same statement gets
+/// `|1`, `|2`, and so on, and therefore a different provider id.
+fn provider_id(account_id: i64, t: &ParsedTxn, occurrence: u32) -> String {
+    let mut key = dedup_identity(t);
+    if occurrence > 0 {
+        key.push('|');
+        key.push_str(&occurrence.to_string());
+    }
+    let mut h = Sha256::new();
+    h.update(key);
     format!("cot-pdf:{account_id}:{:x}", h.finalize())
 }
 
@@ -470,6 +482,7 @@ pub async fn import_parsed(
     let bills = db.list_bills().await.unwrap_or_default();
     let bill_matchers = crate::bill_match::compile(&bills);
 
+    let mut occurrences: HashMap<String, u32> = HashMap::new();
     for (n, t) in parsed.transactions.iter().enumerate() {
         let ts = t
             .date
@@ -477,21 +490,36 @@ pub async fn import_parsed(
             .ok_or_else(|| "invalid txn date".to_string())?
             .and_utc()
             .timestamp();
-        let hash = provider_id(account_id, t);
+        let ident = dedup_identity(t);
+        let occurrence = occurrences.get(&ident).copied().unwrap_or(0);
+        occurrences.insert(ident, occurrence + 1);
+        let hash = provider_id(account_id, t, occurrence);
 
         if db.is_txn_seen(account_id, &hash).await.unwrap_or(false) {
             skipped += 1;
             continue;
         }
-        if let Ok(Some(existing_id)) = db
-            .find_matching_transaction(account_id, ts, &t.description, t.amount_cents, t.is_credit)
-            .await
-        {
-            let _ = db
-                .record_txn_imported(account_id, &hash, Some(existing_id), false, None)
-                .await;
-            skipped += 1;
-            continue;
+        // The first copy of a line can still attach to a row that was stored
+        // under another provider id (the pre-occurrence key, or a manual row).
+        // A later identical line is a second charge: matching it to the earlier
+        // row would drop it.
+        if occurrence == 0 {
+            if let Ok(Some(existing_id)) = db
+                .find_matching_transaction(
+                    account_id,
+                    ts,
+                    &t.description,
+                    t.amount_cents,
+                    t.is_credit,
+                )
+                .await
+            {
+                let _ = db
+                    .record_txn_imported(account_id, &hash, Some(existing_id), false, None)
+                    .await;
+                skipped += 1;
+                continue;
+            }
         }
 
         let pseudo = Transaction {
@@ -963,5 +991,81 @@ Account Statement
             .await
             .unwrap();
         assert_eq!(rows.len(), 7);
+    }
+
+    const IDENTICAL_SAME_DAY: &str = r#"
+                                                                                                                08 October 2026 - 07 November 2026
+                     Opening Balance                                 Spending Activity                           Repayment Activity                                 Closing Balance
+                                £0.00                                         +£20.00                                           £0.00                                        £20.00
+  22/10/2026                 22/10/2026             Card              *4080         SYNTHETIC SAME DAY                                             10.00                10.00
+  22/10/2026                 22/10/2026             Card              *4080         SYNTHETIC SAME DAY                                             10.00                20.00
+  -                          07/11/2026             -               -              Closing Balance                                                          -               20.00
+"#;
+
+    #[test]
+    fn occurrence_zero_keeps_the_legacy_dedup_key() {
+        let txn = ParsedTxn {
+            date: NaiveDate::from_ymd_opt(2026, 10, 22).unwrap(),
+            description: "SYNTHETIC SAME DAY".into(),
+            amount_cents: 1_000,
+            is_credit: false,
+        };
+        let mut h = Sha256::new();
+        h.update(format!(
+            "{}|{}|{}|{}",
+            txn.date.format("%Y-%m-%d"),
+            txn.amount_cents,
+            0,
+            txn.description.to_ascii_lowercase()
+        ));
+        let legacy = format!("cot-pdf:30:{:x}", h.finalize());
+        assert_eq!(provider_id(30, &txn, 0), legacy);
+        assert_ne!(provider_id(30, &txn, 1), legacy);
+    }
+
+    #[tokio::test]
+    async fn identical_same_day_lines_import_and_reimport_is_noop() {
+        let db = test_db().await;
+        let acct = db
+            .create_manual_account("Capital On Tap", "business_credit_card", None)
+            .await
+            .unwrap();
+        let parsed = parse_text(IDENTICAL_SAME_DAY).unwrap();
+        assert_eq!(parsed.transactions.len(), 2);
+        assert_eq!(parsed.transactions[0], parsed.transactions[1]);
+
+        let (i1, s1, e1) = import_parsed(&db, acct.id, &parsed).await.unwrap();
+        assert!(e1.is_empty(), "{e1:?}");
+        assert_eq!(i1, 2);
+        assert_eq!(s1, 0);
+
+        let (i2, s2, e2) = import_parsed(&db, acct.id, &parsed).await.unwrap();
+        assert!(e2.is_empty(), "{e2:?}");
+        assert_eq!(i2, 0);
+        assert_eq!(s2, 2);
+
+        let rows = db
+            .list_transactions(
+                Some(&[acct.id]),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                20,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        let mut ids: Vec<_> = rows.iter().map(|r| r.provider_txn_id.clone()).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 2);
+        assert!(ids
+            .iter()
+            .all(|id| id.starts_with(&format!("cot-pdf:{}:", acct.id))));
     }
 }
