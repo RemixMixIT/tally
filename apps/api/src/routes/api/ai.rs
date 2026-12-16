@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SettingsBody {
     pub openrouter_api_key: Option<String>,
     pub openrouter_model: Option<String>,
@@ -162,4 +163,17 @@ pub async fn bulk(
 
 fn internal<E: std::fmt::Display>(e: E) -> (StatusCode, String) {
     (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SettingsBody;
+
+    #[test]
+    fn settings_screen_cannot_set_a_role() {
+        assert!(serde_json::from_str::<SettingsBody>(r#"{"role":"approver"}"#).is_err());
+        let ok: SettingsBody = serde_json::from_str(r#"{"auto_categorise":false}"#).unwrap();
+        assert_eq!(ok.auto_categorise, Some(false));
+        assert!(ok.openrouter_api_key.is_none());
+    }
 }

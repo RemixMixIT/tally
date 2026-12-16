@@ -153,6 +153,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "purpose",
         sql: include_str!("../migrations/0027_purpose.sql"),
     },
+    Migration {
+        version: 28,
+        name: "user_role",
+        sql: include_str!("../migrations/0028_user_role.sql"),
+    },
 ];
 
 #[cfg(test)]
@@ -172,6 +177,8 @@ const PRE_V1_DOWN_SQL: &str = include_str!("../migrations/down/0025_pre_v1_data_
 const CLAIM_CHOICE_DOWN_SQL: &str = include_str!("../migrations/down/0026_claim_choice.sql");
 #[cfg(test)]
 const PURPOSE_DOWN_SQL: &str = include_str!("../migrations/down/0027_purpose.sql");
+#[cfg(test)]
+const USER_ROLE_DOWN_SQL: &str = include_str!("../migrations/down/0028_user_role.sql");
 
 const LEDGER_DDL: &str = "CREATE TABLE IF NOT EXISTS _sqlx_migrations (
     version BIGINT PRIMARY KEY,
@@ -296,7 +303,7 @@ mod tests {
     async fn fresh_db_applies_all_migrations() {
         let conn = mem().await;
         run(&conn).await.unwrap();
-        assert_eq!(applied_versions(&conn).await, (1..=27).collect::<Vec<_>>());
+        assert_eq!(applied_versions(&conn).await, (1..=28).collect::<Vec<_>>());
         // The real migration SQL produced real tables under libsql (dialect smoke check).
         assert!(app_table_count(&conn).await > 0);
         assert!(table_exists(&conn, "pending_receipt").await);
@@ -337,7 +344,7 @@ mod tests {
         let conn = mem().await;
         run(&conn).await.unwrap();
         run(&conn).await.unwrap(); // second run must be a no-op, not an error
-        assert_eq!(applied_versions(&conn).await, (1..=27).collect::<Vec<_>>());
+        assert_eq!(applied_versions(&conn).await, (1..=28).collect::<Vec<_>>());
     }
 
     #[tokio::test]
@@ -347,6 +354,7 @@ mod tests {
         let before = app_table_count(&conn).await;
         // 0027 adds purpose. 0025 adds claim_client and receipt_file. Take those off
         // first, then 0024, 0023, 0022, and 0021, which sit on pending_receipt, before Package B.
+        conn.execute_batch(USER_ROLE_DOWN_SQL).await.unwrap();
         conn.execute_batch(PURPOSE_DOWN_SQL).await.unwrap();
         conn.execute_batch(CLAIM_CHOICE_DOWN_SQL).await.unwrap();
         conn.execute_batch(PRE_V1_DOWN_SQL).await.unwrap();
@@ -377,7 +385,7 @@ mod tests {
         assert!(column_exists(&conn, "pending_receipt", "claim_flags").await);
         assert!(table_exists(&conn, "receipt_asset_seen").await);
         assert!(table_exists(&conn, "claim_pack").await);
-        assert_eq!(applied_versions(&conn).await, (1..=27).collect::<Vec<_>>());
+        assert_eq!(applied_versions(&conn).await, (1..=28).collect::<Vec<_>>());
     }
 
     #[tokio::test]
@@ -385,6 +393,7 @@ mod tests {
         let conn = mem().await;
         run(&conn).await.unwrap();
         // 0027, 0025, 0024, 0023 and 0022 also alter pending_receipt; take them off first so version 21 can re-apply alone.
+        conn.execute_batch(USER_ROLE_DOWN_SQL).await.unwrap();
         conn.execute_batch(PURPOSE_DOWN_SQL).await.unwrap();
         conn.execute_batch(CLAIM_CHOICE_DOWN_SQL).await.unwrap();
         conn.execute_batch(PRE_V1_DOWN_SQL).await.unwrap();
@@ -399,13 +408,14 @@ mod tests {
         assert_eq!(applied_versions(&conn).await, (1..=20).collect::<Vec<_>>());
         run(&conn).await.unwrap();
         assert!(column_exists(&conn, "pending_receipt", "claim_flags").await);
-        assert_eq!(applied_versions(&conn).await, (1..=27).collect::<Vec<_>>());
+        assert_eq!(applied_versions(&conn).await, (1..=28).collect::<Vec<_>>());
     }
 
     #[tokio::test]
     async fn package_c_down_removes_seen_set_and_keeps_pending_receipt() {
         let conn = mem().await;
         run(&conn).await.unwrap();
+        conn.execute_batch(USER_ROLE_DOWN_SQL).await.unwrap();
         conn.execute_batch(PURPOSE_DOWN_SQL).await.unwrap();
         conn.execute_batch(CLAIM_CHOICE_DOWN_SQL).await.unwrap();
         conn.execute_batch(PRE_V1_DOWN_SQL).await.unwrap();
@@ -422,7 +432,7 @@ mod tests {
         assert!(table_exists(&conn, "receipt_asset_seen").await);
         assert!(column_exists(&conn, "pending_receipt", "extracted_supplier").await);
         assert!(table_exists(&conn, "claim_pack").await);
-        assert_eq!(applied_versions(&conn).await, (1..=27).collect::<Vec<_>>());
+        assert_eq!(applied_versions(&conn).await, (1..=28).collect::<Vec<_>>());
     }
 
     #[tokio::test]
@@ -433,7 +443,7 @@ mod tests {
         // and a re-running one would build tables. We assert no app table was created.
         let conn = mem().await;
         conn.execute_batch(LEDGER_DDL).await.unwrap();
-        for v in 1..=27i64 {
+        for v in 1..=28i64 {
             conn.execute(
                 "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
                  VALUES (?1, 'x', 1, ?2, 0)",
@@ -454,6 +464,7 @@ mod tests {
     async fn manual_details_down_removes_only_the_new_columns() {
         let conn = mem().await;
         run(&conn).await.unwrap();
+        conn.execute_batch(USER_ROLE_DOWN_SQL).await.unwrap();
         conn.execute_batch(PURPOSE_DOWN_SQL).await.unwrap();
         conn.execute_batch(CLAIM_CHOICE_DOWN_SQL).await.unwrap();
         conn.execute_batch(PRE_V1_DOWN_SQL).await.unwrap();
@@ -466,7 +477,7 @@ mod tests {
         run(&conn).await.unwrap();
         assert!(column_exists(&conn, "pending_receipt", "ocr_text").await);
         assert!(column_exists(&conn, "pending_receipt", "detail_source").await);
-        assert_eq!(applied_versions(&conn).await, (1..=27).collect::<Vec<_>>());
+        assert_eq!(applied_versions(&conn).await, (1..=28).collect::<Vec<_>>());
     }
 
     #[tokio::test]
@@ -534,6 +545,7 @@ mod tests {
         assert_eq!(kind, "standard");
         assert_eq!(status, "final");
 
+        conn.execute_batch(USER_ROLE_DOWN_SQL).await.unwrap();
         conn.execute_batch(PURPOSE_DOWN_SQL).await.unwrap();
         conn.execute_batch(CLAIM_CHOICE_DOWN_SQL).await.unwrap();
         assert!(
@@ -593,6 +605,7 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(party, "Client-X");
+        conn.execute_batch(USER_ROLE_DOWN_SQL).await.unwrap();
         conn.execute_batch(PURPOSE_DOWN_SQL).await.unwrap();
         assert!(
             conn.execute_batch(CLAIM_CHOICE_DOWN_SQL).await.is_err(),
@@ -790,10 +803,113 @@ mod tests {
         assert_eq!(receipts_before, receipts_after);
         assert_eq!(txns_before, txns_after);
         assert_eq!(accounts_before, accounts_after);
+        conn.execute_batch(USER_ROLE_DOWN_SQL).await.unwrap();
         conn.execute_batch(PURPOSE_DOWN_SQL).await.unwrap();
         assert!(!column_exists(&conn, "pending_receipt", "purpose").await);
         assert!(!column_exists(&conn, "transactions", "purpose").await);
         assert!(column_exists(&conn, "transactions", "claim_flags").await);
         assert!(column_exists(&conn, "pending_receipt", "claim_flags").await);
+    }
+
+    #[tokio::test]
+    async fn user_role_assigns_john_only_and_down_removes_the_column() {
+        let conn = mem().await;
+        conn.execute_batch(LEDGER_DDL).await.unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=OFF;").await.ok();
+        for m in MIGRATIONS.iter().filter(|m| m.version < 28) {
+            let tx = conn.transaction().await.unwrap();
+            tx.execute_batch(m.sql).await.unwrap();
+            tx.execute(
+                "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+                 VALUES (?1, ?2, 1, ?3, 0)",
+                libsql::params![m.version, m.name, Vec::<u8>::new()],
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+        conn.execute_batch("PRAGMA foreign_keys=ON;").await.ok();
+        for (name, admin) in [
+            ("John", 1_i64),
+            ("finance-ro", 0),
+            ("finance-categorise", 1),
+            ("Johnny", 1),
+        ] {
+            conn.execute(
+                "INSERT INTO users (username, password_hash, created_at, is_admin) \
+                 VALUES (?1, 'test-hash', 1, ?2)",
+                libsql::params![name, admin],
+            )
+            .await
+            .unwrap();
+        }
+
+        run(&conn).await.unwrap();
+        assert!(column_exists(&conn, "users", "role").await);
+
+        async fn role_of(conn: &Connection, name: &str) -> Option<String> {
+            let mut rows = conn
+                .query(
+                    "SELECT role FROM users WHERE username = ?1",
+                    libsql::params![name],
+                )
+                .await
+                .unwrap();
+            rows.next().await.unwrap().unwrap().get(0).unwrap()
+        }
+
+        assert_eq!(role_of(&conn, "John").await.as_deref(), Some("approver"));
+        assert_eq!(role_of(&conn, "finance-ro").await, None);
+        assert_eq!(role_of(&conn, "finance-categorise").await, None);
+        assert_eq!(role_of(&conn, "Johnny").await, None);
+        {
+            let mut rows = conn
+                .query(
+                    "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'users_one_approver'",
+                    (),
+                )
+                .await
+                .unwrap();
+            let indexes: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();
+            assert_eq!(indexes, 1);
+        }
+        let second = conn
+            .execute(
+                "UPDATE users SET role = 'approver' WHERE username = 'finance-categorise'",
+                (),
+            )
+            .await
+            .unwrap_err();
+        let second = second.to_string().to_ascii_lowercase();
+        assert!(
+            second.contains("unique") || second.contains("constraint"),
+            "a second approver is refused, got {second}"
+        );
+        let unknown = conn
+            .execute(
+                "UPDATE users SET role = 'admin' WHERE username = 'finance-ro'",
+                (),
+            )
+            .await
+            .unwrap_err();
+        let unknown = unknown.to_string().to_ascii_lowercase();
+        assert!(
+            unknown.contains("check") || unknown.contains("constraint"),
+            "an unknown role is refused, got {unknown}"
+        );
+
+        conn.execute_batch(USER_ROLE_DOWN_SQL).await.unwrap();
+        assert!(!column_exists(&conn, "users", "role").await);
+        assert_eq!(applied_versions(&conn).await, (1..=27).collect::<Vec<_>>());
+        let n: i64 = {
+            let mut rows = conn.query("SELECT count(*) FROM users", ()).await.unwrap();
+            rows.next().await.unwrap().unwrap().get(0).unwrap()
+        };
+        assert_eq!(n, 4);
+
+        run(&conn).await.unwrap();
+        assert_eq!(role_of(&conn, "John").await.as_deref(), Some("approver"));
+        assert_eq!(role_of(&conn, "finance-ro").await, None);
+        assert_eq!(applied_versions(&conn).await, (1..=28).collect::<Vec<_>>());
     }
 }

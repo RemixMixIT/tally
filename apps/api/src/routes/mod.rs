@@ -295,6 +295,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/vanquis/import", post(api::vanquis::import))
         .route("/capital-on-tap/import", post(api::capital_on_tap::import))
+        .nest("/documents", api::documents::router(state.clone()))
+        .nest("/journals", api::journals::router(state.clone()))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::middleware::require_auth,
