@@ -16,6 +16,7 @@ mod clients;
 mod crypto;
 mod db;
 mod director;
+mod doc_store;
 mod expenditure;
 mod finance;
 mod finance_store;

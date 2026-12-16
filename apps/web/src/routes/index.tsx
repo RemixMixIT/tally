@@ -110,6 +110,15 @@ function Dashboard() {
     queryFn: () => api.get<StaleHoldingsSummary>("/api/stale-holdings"),
   });
   const staleCount = headlineCount(stale.data);
+  const waiting = useQuery({
+    queryKey: ["documents-waiting"],
+    queryFn: () =>
+      api.get<{
+        documents_waiting: number;
+        journals_waiting: number;
+        can_open: boolean;
+      }>("/api/documents/waiting-count"),
+  });
 
   const spendSeries = useQuery({
     queryKey: ["spend-series", categories.data?.categories.map((c) => c.id).join(",")],
@@ -236,6 +245,35 @@ function Dashboard() {
           </p>
         </div>
       </header>
+
+      {waiting.data && (
+        <section className="card p-5 fade-in flex flex-wrap items-center justify-between gap-4">
+          <div className="flex flex-wrap gap-8">
+            <div>
+              <p className="text-[10px] uppercase tracking-widest text-mid mb-1">
+                Documents waiting
+              </p>
+              <p className="font-extrabold text-3xl mono">
+                {waiting.data.documents_waiting}
+              </p>
+            </div>
+            <div>
+              <p className="text-[10px] uppercase tracking-widest text-mid mb-1">
+                Journals waiting
+              </p>
+              <p className="font-extrabold text-3xl mono">
+                {waiting.data.journals_waiting}
+              </p>
+            </div>
+          </div>
+          {waiting.data.can_open && (
+            <Link to="/documents" className="btn-ghost text-sm">
+              Open documents
+              <ArrowRight className="size-4" />
+            </Link>
+          )}
+        </section>
+      )}
 
       {/* Bento grid: 12 cols, varying spans */}
       <div className="grid grid-cols-12 auto-rows-[minmax(0,auto)] gap-4 fade-in-1">

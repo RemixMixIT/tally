@@ -1,0 +1,2210 @@
+//! Document store for C3: upload checks, SHA-256 files, versions, types, packs,
+//! withdraw, reject, revise, and navigation links.
+//!
+//! Approval, stamping, filing, and journals are later jobs. Nothing here deletes
+//! a document, a version, or an audit row. Times are stored in UTC and also
+//! returned for Europe/London, because the container clock is UTC.
+
+use crate::access::Caller;
+use crate::audit_chain::{self, NewAudit};
+use crate::auth::Role;
+use crate::db::Db;
+use crate::mail_safe;
+use axum::http::StatusCode;
+use chrono::{DateTime, NaiveDate};
+use chrono_tz::Europe::London;
+use libsql::params;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+
+pub const MAX_PDF_BYTES: usize = 25 * 1024 * 1024;
+
+pub const FOLDER_RULES: &[&str] = &[
+    "Board Minutes/<YYYY>/",
+    "Dividends/<YYYY-MM-DD> <short description>/",
+    "Management Accounts/<YYYY-MM>/",
+    "Director Loan/<YYYY>/",
+    "<Name>/<YYYY>/",
+];
+
+const DIVIDEND_JOURNAL_TEMPLATE: &str = concat!(
+    r#"{"lines":[{"side":"debit","category_setting":"dividends_category_id"},"#,
+    r#"{"side":"credit","category_setting":"director_loan_category_id"}],"#,
+    r#""amount_field":"dividend_amount_pence","date_field":"document_date","#,
+    r#""settlement_methods":["Credited to director's loan","Paid in cash from Tide"]}"#
+);
+
+const SETTLEMENTS: &[&str] = &["Credited to director's loan", "Paid in cash from Tide"];
+
+#[derive(Debug)]
+pub struct DocError {
+    pub status: StatusCode,
+    pub message: &'static str,
+}
+
+impl DocError {
+    fn bad(message: &'static str) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message,
+        }
+    }
+    fn forbidden() -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            message: "forbidden",
+        }
+    }
+    fn not_found() -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            message: "not found",
+        }
+    }
+    fn conflict(message: &'static str) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            message,
+        }
+    }
+    fn internal() -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: "internal error",
+        }
+    }
+}
+
+pub fn documents_dir() -> PathBuf {
+    match std::env::var("TALLY_DATA_DIR") {
+        Ok(dir) if !dir.trim().is_empty() => PathBuf::from(dir.trim()).join("documents"),
+        _ => PathBuf::from("/app/data/documents"),
+    }
+}
+
+pub fn display_id(id: i64) -> String {
+    format!("D-{id:06}")
+}
+
+pub fn journal_display_id(id: i64) -> String {
+    format!("J-{id:06}")
+}
+
+/// Europe/London wall time with GMT or BST. `utc` is an RFC 3339 timestamp.
+pub fn london_display(utc: &str) -> Option<String> {
+    let parsed = DateTime::parse_from_rfc3339(utc).ok()?;
+    let local = parsed.with_timezone(&London);
+    let zone = local.format("%Z").to_string();
+    let day = local.format("%d").to_string();
+    let day = day.trim_start_matches('0');
+    let rest = local.format("%b %Y %H:%M").to_string();
+    Some(format!("{day} {rest} {zone}"))
+}
+
+pub fn check_size(len: usize) -> Result<(), DocError> {
+    if len == 0 {
+        return Err(DocError::bad("pdf only"));
+    }
+    if len > MAX_PDF_BYTES {
+        return Err(DocError::bad("file is over the 25 MiB cap"));
+    }
+    Ok(())
+}
+
+/// PDF only, must parse, and must not be encrypted or already signed.
+/// Returns the page count when the page objects are visible in the file.
+pub fn inspect_pdf(bytes: &[u8]) -> Result<Option<i64>, DocError> {
+    check_size(bytes.len())?;
+    if !bytes.starts_with(b"%PDF-") {
+        return Err(DocError::bad("pdf only"));
+    }
+    if !pdf_parsed(bytes) {
+        return Err(DocError::bad("could not parse pdf"));
+    }
+    if has_pdf_token(bytes, b"/Encrypt") {
+        return Err(DocError::bad("encrypted pdf"));
+    }
+    if has_pdf_token(bytes, b"/ByteRange") || has_signature(bytes) {
+        return Err(DocError::bad("signed pdf"));
+    }
+    Ok(page_count(bytes))
+}
+
+pub fn content_disposition(filename: &str, inline: bool) -> String {
+    let kind = if inline { "inline" } else { "attachment" };
+    let name = header_filename(filename);
+    format!("{kind}; filename=\"{name}\"")
+}
+
+pub fn can_open(role: Option<Role>) -> bool {
+    matches!(role, Some(Role::Approver | Role::Preparer))
+}
+
+#[derive(Debug)]
+pub struct UploadInput {
+    pub filename: String,
+    pub bytes: Vec<u8>,
+    pub type_id: i64,
+    pub description: String,
+    pub document_date: String,
+    pub dividend_pack_id: Option<i64>,
+    pub pack_description: Option<String>,
+    pub dividend_amount: Option<String>,
+    pub settlement_method: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct ReviseInput {
+    pub filename: String,
+    pub bytes: Vec<u8>,
+    pub type_id: Option<i64>,
+    pub description: Option<String>,
+    pub document_date: Option<String>,
+    pub dividend_pack_id: Option<i64>,
+    pub pack_description: Option<String>,
+    pub dividend_amount: Option<String>,
+    pub settlement_method: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NewType {
+    pub name: String,
+    pub folder_rule: String,
+    pub proposes_journal: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NewPack {
+    pub document_date: String,
+    pub short_description: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NewLink {
+    pub to_document_id: Option<i64>,
+    pub to_journal_id: Option<i64>,
+}
+
+#[derive(Serialize)]
+pub struct TypeList {
+    pub types: Vec<TypeRow>,
+    pub folder_rules: &'static [&'static str],
+}
+
+#[derive(Serialize)]
+pub struct TypeRow {
+    pub id: i64,
+    pub name: String,
+    pub code: String,
+    pub folder_rule: String,
+    pub proposes_journal: bool,
+}
+
+#[derive(Serialize)]
+pub struct PackRow {
+    pub id: i64,
+    pub document_date: String,
+    pub short_description: String,
+    pub label: String,
+}
+
+#[derive(Serialize)]
+pub struct Summary {
+    pub id: i64,
+    pub display_id: String,
+    pub status: String,
+    pub type_name: Option<String>,
+    pub description: Option<String>,
+    pub original_filename: Option<String>,
+    pub document_date: Option<String>,
+    pub uploaded_by: Option<String>,
+    pub uploaded_at: Option<String>,
+    pub uploaded_at_london: Option<String>,
+    pub sha256: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct DocumentDetail {
+    pub id: i64,
+    pub display_id: String,
+    pub status: String,
+    pub created_at: String,
+    pub created_at_london: Option<String>,
+    pub current_version_id: Option<i64>,
+    pub versions: Vec<VersionJson>,
+    pub links: Vec<LinkJson>,
+    pub rejection: Option<RejectionJson>,
+    pub actions: Actions,
+}
+
+#[derive(Serialize)]
+pub struct VersionJson {
+    pub id: i64,
+    pub version_no: i64,
+    pub type_id: i64,
+    pub type_name: String,
+    pub type_code: String,
+    pub description: String,
+    pub document_date: String,
+    pub original_filename: String,
+    pub sha256: String,
+    pub size_bytes: i64,
+    pub page_count: Option<i64>,
+    pub uploaded_by: Option<String>,
+    pub uploaded_at: String,
+    pub uploaded_at_london: Option<String>,
+    pub dividend_pack_id: Option<i64>,
+    pub pack_label: Option<String>,
+    pub settlement_method: Option<String>,
+    pub has_amount: bool,
+}
+
+#[derive(Serialize)]
+pub struct LinkJson {
+    pub id: i64,
+    pub to_document_id: Option<i64>,
+    pub to_document_display_id: Option<String>,
+    pub to_journal_id: Option<i64>,
+    pub to_journal_display_id: Option<String>,
+    pub created_at: String,
+    pub created_at_london: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct RejectionJson {
+    pub reason: String,
+    pub by: String,
+    pub at: String,
+    pub at_london: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct Actions {
+    pub withdraw: bool,
+    pub reject: bool,
+    pub revise: bool,
+    pub link: bool,
+}
+
+pub struct StoredFile {
+    pub bytes: Vec<u8>,
+    pub filename: String,
+}
+
+pub async fn list_documents(
+    db: &Db,
+    caller: &Caller,
+    status: Option<&str>,
+) -> Result<Vec<Summary>, DocError> {
+    ensure_role(caller)?;
+    if let Some(status) = status {
+        if !is_document_status(status) {
+            return Err(DocError::bad("unknown status"));
+        }
+    }
+    let sql = "SELECT d.id, d.status, t.name, v.description, v.original_filename, \
+               v.document_date, u.username, v.uploaded_at, v.sha256 \
+               FROM document d \
+               LEFT JOIN document_version v ON v.id = d.current_version_id \
+               LEFT JOIN document_type t ON t.id = v.type_id \
+               LEFT JOIN users u ON u.id = v.uploaded_by \
+               WHERE (?1 IS NULL OR d.status = ?1) \
+               ORDER BY d.id DESC";
+    let mut rows = db.conn.query(sql, params![status]).await.map_err(map_sql)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await.map_err(map_sql)? {
+        let id: i64 = row.get(0).map_err(map_sql)?;
+        let status: String = row.get(1).map_err(map_sql)?;
+        let type_name: Option<String> = row.get(2).map_err(map_sql)?;
+        let description: Option<String> = row.get(3).map_err(map_sql)?;
+        let original_filename: Option<String> = row.get(4).map_err(map_sql)?;
+        let document_date: Option<String> = row.get(5).map_err(map_sql)?;
+        let uploaded_by: Option<String> = row.get(6).map_err(map_sql)?;
+        let uploaded_at: Option<String> = row.get(7).map_err(map_sql)?;
+        let sha256: Option<String> = row.get(8).map_err(map_sql)?;
+        out.push(Summary {
+            id,
+            display_id: display_id(id),
+            status,
+            type_name,
+            description,
+            original_filename,
+            document_date,
+            uploaded_by,
+            uploaded_at_london: uploaded_at.as_deref().and_then(london_display),
+            uploaded_at,
+            sha256,
+        });
+    }
+    Ok(out)
+}
+
+pub async fn get_document(db: &Db, caller: &Caller, id: i64) -> Result<DocumentDetail, DocError> {
+    ensure_role(caller)?;
+    load(db, caller, id).await
+}
+
+pub async fn upload(
+    db: &Db,
+    files_dir: &Path,
+    caller: &Caller,
+    input: UploadInput,
+) -> Result<DocumentDetail, DocError> {
+    ensure_role(caller)?;
+    let description = clean_text(&input.description, 500, "description")?;
+    let document_date = clean_date(&input.document_date)?;
+    let filename = safe_store_name(&input.filename);
+    let pages = inspect_pdf(&input.bytes)?;
+    let sha = mail_safe::sha256_hex(&input.bytes);
+    let kind = load_type(db, input.type_id).await?;
+    let (pack_id, amount, settlement) = resolve_pack_and_amount(
+        db,
+        &kind,
+        input.dividend_pack_id,
+        input.pack_description.as_deref(),
+        input.dividend_amount.as_deref(),
+        input.settlement_method.as_deref(),
+        None,
+    )
+    .await?;
+    let path = write_pdf(files_dir, &sha, &input.bytes).await?;
+    let storage = path.to_string_lossy().to_string();
+    let now = now_utc();
+
+    begin(&db.conn).await?;
+    let created = async {
+        let pack_id = materialise_pack(&db.conn, caller, pack_id, &document_date, &now).await?;
+        db.conn
+            .execute(
+                "INSERT INTO document (created_by, created_at, status) VALUES (?1, ?2, 'pending')",
+                params![caller.user.id, now.clone()],
+            )
+            .await
+            .map_err(map_sql)?;
+        let doc_id = last_id(&db.conn).await?;
+        insert_version(
+            &db.conn,
+            VersionInsert {
+                document_id: doc_id,
+                version_no: 1,
+                type_id: kind.id,
+                description: &description,
+                document_date: &document_date,
+                pack_id,
+                filename: &filename,
+                sha: &sha,
+                size_bytes: input.bytes.len() as i64,
+                pages,
+                storage: &storage,
+                uploaded_by: caller.user.id,
+                uploaded_at: &now,
+                amount,
+                settlement: settlement.as_deref(),
+            },
+        )
+        .await?;
+        let version_id = last_id(&db.conn).await?;
+        let changed = db
+            .conn
+            .execute(
+                "UPDATE document SET current_version_id = ?1 WHERE id = ?2 AND status = 'pending'",
+                params![version_id, doc_id],
+            )
+            .await
+            .map_err(map_sql)?;
+        if changed != 1 {
+            return Err(DocError::conflict("that change is not allowed"));
+        }
+        write_event(
+            &db.conn,
+            caller,
+            "upload",
+            &display_id(doc_id),
+            None,
+            json!({
+                "version_id": version_id,
+                "sha256": sha,
+                "type": kind.code,
+            }),
+            &now,
+        )
+        .await?;
+        Ok(doc_id)
+    }
+    .await;
+    match created {
+        Ok(doc_id) => {
+            commit(&db.conn).await?;
+            load(db, caller, doc_id).await
+        }
+        Err(err) => {
+            rollback(&db.conn).await;
+            Err(err)
+        }
+    }
+}
+
+pub async fn revise(
+    db: &Db,
+    files_dir: &Path,
+    caller: &Caller,
+    id: i64,
+    input: ReviseInput,
+) -> Result<DocumentDetail, DocError> {
+    ensure_role(caller)?;
+    let filename = safe_store_name(&input.filename);
+    let pages = inspect_pdf(&input.bytes)?;
+    let sha = mail_safe::sha256_hex(&input.bytes);
+    let path = write_pdf(files_dir, &sha, &input.bytes).await?;
+    let storage = path.to_string_lossy().to_string();
+    let now = now_utc();
+
+    begin(&db.conn).await?;
+    let created = async {
+        let current = lock_current(&db.conn, id).await?;
+        if current.status != "revision_needed" {
+            return Err(DocError::conflict(
+                "that document is not waiting for a revision",
+            ));
+        }
+        if current.uploaded_by != Some(caller.user.id) {
+            return Err(DocError::forbidden());
+        }
+        let type_id = input.type_id.unwrap_or(current.type_id);
+        let kind = load_type(db, type_id).await?;
+        let description = match input.description.as_deref() {
+            Some(text) => clean_text(text, 500, "description")?,
+            None => current.description.clone(),
+        };
+        let document_date = match input.document_date.as_deref() {
+            Some(date) => clean_date(date)?,
+            None => current.document_date.clone(),
+        };
+        let pack_given = input
+            .dividend_pack_id
+            .or(if input.pack_description.is_some() {
+                None
+            } else {
+                current.dividend_pack_id
+            });
+        let keep_amount = if input.dividend_amount.is_none() {
+            current.dividend_amount_pence
+        } else {
+            None
+        };
+        let (pack_id, amount, settlement) = resolve_pack_and_amount(
+            db,
+            &kind,
+            pack_given,
+            input.pack_description.as_deref(),
+            input.dividend_amount.as_deref(),
+            input
+                .settlement_method
+                .as_deref()
+                .or(current.settlement_method.as_deref()),
+            keep_amount,
+        )
+        .await?;
+        let pack_id = materialise_pack(&db.conn, caller, pack_id, &document_date, &now).await?;
+        let version_no = current.version_no + 1;
+        insert_version(
+            &db.conn,
+            VersionInsert {
+                document_id: id,
+                version_no,
+                type_id: kind.id,
+                description: &description,
+                document_date: &document_date,
+                pack_id,
+                filename: &filename,
+                sha: &sha,
+                size_bytes: input.bytes.len() as i64,
+                pages,
+                storage: &storage,
+                uploaded_by: caller.user.id,
+                uploaded_at: &now,
+                amount,
+                settlement: settlement.as_deref(),
+            },
+        )
+        .await?;
+        let version_id = last_id(&db.conn).await?;
+        let changed = db
+            .conn
+            .execute(
+                "UPDATE document SET status = 'pending', current_version_id = ?1 \
+                 WHERE id = ?2 AND status = 'revision_needed'",
+                params![version_id, id],
+            )
+            .await
+            .map_err(map_sql)?;
+        if changed != 1 {
+            return Err(DocError::conflict("that change is not allowed"));
+        }
+        write_event(
+            &db.conn,
+            caller,
+            "revise",
+            &display_id(id),
+            None,
+            json!({
+                "version_id": version_id,
+                "sha256": sha,
+                "type": kind.code,
+            }),
+            &now,
+        )
+        .await?;
+        Ok(id)
+    }
+    .await;
+    match created {
+        Ok(doc_id) => {
+            commit(&db.conn).await?;
+            load(db, caller, doc_id).await
+        }
+        Err(err) => {
+            rollback(&db.conn).await;
+            Err(err)
+        }
+    }
+}
+
+pub async fn withdraw(db: &Db, caller: &Caller, id: i64) -> Result<DocumentDetail, DocError> {
+    ensure_role(caller)?;
+    let now = now_utc();
+    begin(&db.conn).await?;
+    let result = async {
+        let current = lock_current(&db.conn, id).await?;
+        if current.status != "pending" {
+            return Err(DocError::conflict("that document is not pending"));
+        }
+        if !may_withdraw(caller, current.uploaded_by) {
+            return Err(DocError::forbidden());
+        }
+        let changed = db
+            .conn
+            .execute(
+                "UPDATE document SET status = 'withdrawn' WHERE id = ?1 AND status = 'pending'",
+                params![id],
+            )
+            .await
+            .map_err(map_sql)?;
+        if changed != 1 {
+            return Err(DocError::conflict("that change is not allowed"));
+        }
+        write_event(
+            &db.conn,
+            caller,
+            "withdraw",
+            &display_id(id),
+            None,
+            json!({ "version_id": current.version_id }),
+            &now,
+        )
+        .await?;
+        Ok(id)
+    }
+    .await;
+    match result {
+        Ok(doc_id) => {
+            commit(&db.conn).await?;
+            load(db, caller, doc_id).await
+        }
+        Err(err) => {
+            rollback(&db.conn).await;
+            Err(err)
+        }
+    }
+}
+
+pub async fn reject(
+    db: &Db,
+    caller: &Caller,
+    id: i64,
+    reason: &str,
+) -> Result<DocumentDetail, DocError> {
+    ensure_role(caller)?;
+    if caller.user.role != Some(Role::Approver) {
+        return Err(DocError::forbidden());
+    }
+    let reason = clean_text(reason, 500, "reason")?;
+    let now = now_utc();
+    begin(&db.conn).await?;
+    let result = async {
+        let current = lock_current(&db.conn, id).await?;
+        if current.status != "pending" {
+            return Err(DocError::conflict("that document is not pending"));
+        }
+        let changed = db
+            .conn
+            .execute(
+                "UPDATE document SET status = 'revision_needed' WHERE id = ?1 AND status = 'pending'",
+                params![id],
+            )
+            .await
+            .map_err(map_sql)?;
+        if changed != 1 {
+            return Err(DocError::conflict("that change is not allowed"));
+        }
+        write_event(
+            &db.conn,
+            caller,
+            "reject",
+            &display_id(id),
+            Some(reason.clone()),
+            json!({ "version_id": current.version_id }),
+            &now,
+        )
+        .await?;
+        Ok(id)
+    }
+    .await;
+    match result {
+        Ok(doc_id) => {
+            commit(&db.conn).await?;
+            load(db, caller, doc_id).await
+        }
+        Err(err) => {
+            rollback(&db.conn).await;
+            Err(err)
+        }
+    }
+}
+
+pub async fn add_link(
+    db: &Db,
+    caller: &Caller,
+    id: i64,
+    link: NewLink,
+) -> Result<DocumentDetail, DocError> {
+    ensure_role(caller)?;
+    match (link.to_document_id, link.to_journal_id) {
+        (Some(to), None) if to != id => {}
+        (None, Some(_)) => {}
+        (Some(to), None) if to == id => {
+            return Err(DocError::bad("a document cannot link to itself"))
+        }
+        _ => return Err(DocError::bad("link to a document or a journal")),
+    }
+    let now = now_utc();
+    begin(&db.conn).await?;
+    let result = async {
+        let current = lock_current(&db.conn, id).await?;
+        let _ = current;
+        if let Some(to) = link.to_document_id {
+            let mut rows = db
+                .conn
+                .query("SELECT 1 FROM document WHERE id = ?1", params![to])
+                .await
+                .map_err(map_sql)?;
+            if rows.next().await.map_err(map_sql)?.is_none() {
+                return Err(DocError::not_found());
+            }
+        }
+        if let Some(to) = link.to_journal_id {
+            let mut rows = db
+                .conn
+                .query("SELECT 1 FROM journal WHERE id = ?1", params![to])
+                .await
+                .map_err(map_sql)?;
+            if rows.next().await.map_err(map_sql)?.is_none() {
+                return Err(DocError::not_found());
+            }
+        }
+        db.conn
+            .execute(
+                "INSERT INTO document_link (from_document_id, to_document_id, to_journal_id, created_by, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    id,
+                    link.to_document_id,
+                    link.to_journal_id,
+                    caller.user.id,
+                    now.clone()
+                ],
+            )
+            .await
+            .map_err(map_sql)?;
+        write_event(
+            &db.conn,
+            caller,
+            "link",
+            &display_id(id),
+            None,
+            json!({
+                "to_document_id": link.to_document_id,
+                "to_journal_id": link.to_journal_id,
+            }),
+            &now,
+        )
+        .await?;
+        Ok(id)
+    }
+    .await;
+    match result {
+        Ok(doc_id) => {
+            commit(&db.conn).await?;
+            load(db, caller, doc_id).await
+        }
+        Err(err) => {
+            rollback(&db.conn).await;
+            Err(err)
+        }
+    }
+}
+
+pub async fn list_types(db: &Db, caller: &Caller) -> Result<TypeList, DocError> {
+    ensure_role(caller)?;
+    Ok(TypeList {
+        types: query_types(db).await?,
+        folder_rules: FOLDER_RULES,
+    })
+}
+
+pub async fn add_type(db: &Db, caller: &Caller, input: NewType) -> Result<TypeList, DocError> {
+    ensure_role(caller)?;
+    let name = clean_text(&input.name, 80, "type name")?;
+    let folder_rule = folder_for(&input.folder_rule, &name)?;
+    let code = code_from_name(&name);
+    if code.is_empty() {
+        return Err(DocError::bad("type name is empty"));
+    }
+    let template = if input.proposes_journal {
+        Some(DIVIDEND_JOURNAL_TEMPLATE.to_string())
+    } else {
+        None
+    };
+    let proposes = if input.proposes_journal { 1 } else { 0 };
+    let now = now_utc();
+    begin(&db.conn).await?;
+    let result = async {
+        db.conn
+            .execute(
+                "INSERT INTO document_type (name, code, folder_rule, proposes_journal, journal_template, created_by, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![name.clone(), code.clone(), folder_rule, proposes, template, caller.user.id, now.clone()],
+            )
+            .await
+            .map_err(map_sql)?;
+        write_event(
+            &db.conn,
+            caller,
+            "type_added",
+            &code,
+            None,
+            json!({ "name": name }),
+            &now,
+        )
+        .await?;
+        Ok(())
+    }
+    .await;
+    match result {
+        Ok(()) => {
+            commit(&db.conn).await?;
+            list_types(db, caller).await
+        }
+        Err(err) => {
+            rollback(&db.conn).await;
+            Err(err)
+        }
+    }
+}
+
+pub async fn list_packs(db: &Db, caller: &Caller) -> Result<Vec<PackRow>, DocError> {
+    ensure_role(caller)?;
+    query_packs(db).await
+}
+
+pub async fn add_pack(db: &Db, caller: &Caller, input: NewPack) -> Result<PackRow, DocError> {
+    ensure_role(caller)?;
+    let document_date = clean_date(&input.document_date)?;
+    let short_description = clean_text(&input.short_description, 120, "short description")?;
+    let now = now_utc();
+    begin(&db.conn).await?;
+    let result = async {
+        let id = insert_pack(&db.conn, caller, &document_date, &short_description, &now).await?;
+        write_event(
+            &db.conn,
+            caller,
+            "pack_added",
+            &format!("pack:{id}"),
+            None,
+            json!({ "document_date": document_date }),
+            &now,
+        )
+        .await?;
+        Ok(id)
+    }
+    .await;
+    match result {
+        Ok(id) => {
+            commit(&db.conn).await?;
+            let packs = query_packs(db).await?;
+            packs
+                .into_iter()
+                .find(|p| p.id == id)
+                .ok_or_else(DocError::internal)
+        }
+        Err(err) => {
+            rollback(&db.conn).await;
+            Err(err)
+        }
+    }
+}
+
+pub async fn read_file(
+    db: &Db,
+    files_dir: &Path,
+    caller: &Caller,
+    id: i64,
+    version_id: Option<i64>,
+) -> Result<StoredFile, DocError> {
+    ensure_role(caller)?;
+    let sql = match version_id {
+        Some(_) => {
+            "SELECT storage_path, original_filename FROM document_version \
+             WHERE document_id = ?1 AND id = ?2"
+        }
+        None => {
+            "SELECT v.storage_path, v.original_filename FROM document d \
+             JOIN document_version v ON v.id = d.current_version_id \
+             WHERE d.id = ?1 AND (?2 IS NULL OR v.id = ?2)"
+        }
+    };
+    let mut rows = db
+        .conn
+        .query(sql, params![id, version_id])
+        .await
+        .map_err(map_sql)?;
+    let Some(row) = rows.next().await.map_err(map_sql)? else {
+        return Err(DocError::not_found());
+    };
+    let storage: String = row.get(0).map_err(map_sql)?;
+    let filename: String = row.get(1).map_err(map_sql)?;
+    let path = PathBuf::from(&storage);
+    let root = tokio::fs::canonicalize(files_dir)
+        .await
+        .map_err(|_| DocError::not_found())?;
+    let file = tokio::fs::canonicalize(&path)
+        .await
+        .map_err(|_| DocError::not_found())?;
+    if !file.starts_with(&root) {
+        tracing::error!("document file path is outside the store");
+        return Err(DocError::not_found());
+    }
+    let bytes = tokio::fs::read(&file)
+        .await
+        .map_err(|_| DocError::not_found())?;
+    Ok(StoredFile { bytes, filename })
+}
+
+fn ensure_role(caller: &Caller) -> Result<(), DocError> {
+    if can_open(caller.user.role) {
+        Ok(())
+    } else {
+        Err(DocError::forbidden())
+    }
+}
+
+fn may_withdraw(caller: &Caller, uploaded_by: Option<i64>) -> bool {
+    match caller.user.role {
+        Some(Role::Preparer) => true,
+        Some(Role::Approver) => uploaded_by == Some(caller.user.id),
+        None => false,
+    }
+}
+
+fn is_document_status(status: &str) -> bool {
+    matches!(
+        status,
+        "pending" | "approved" | "withdrawn" | "revision_needed" | "void_requested" | "voided"
+    )
+}
+
+struct TypeKind {
+    id: i64,
+    code: String,
+    proposes_journal: bool,
+}
+
+async fn load_type(db: &Db, id: i64) -> Result<TypeKind, DocError> {
+    let mut rows = db
+        .conn
+        .query(
+            "SELECT id, code, proposes_journal, retired_at FROM document_type WHERE id = ?1",
+            params![id],
+        )
+        .await
+        .map_err(map_sql)?;
+    let Some(row) = rows.next().await.map_err(map_sql)? else {
+        return Err(DocError::bad("unknown type"));
+    };
+    let id: i64 = row.get(0).map_err(map_sql)?;
+    let code: String = row.get(1).map_err(map_sql)?;
+    let proposes: i64 = row.get(2).map_err(map_sql)?;
+    let retired: Option<String> = row.get(3).map_err(map_sql)?;
+    if retired.is_some() {
+        return Err(DocError::bad("unknown type"));
+    }
+    Ok(TypeKind {
+        id,
+        code,
+        proposes_journal: proposes != 0,
+    })
+}
+
+enum PackChoice {
+    None,
+    Existing(i64),
+    Create(String),
+}
+
+async fn resolve_pack_and_amount(
+    db: &Db,
+    kind: &TypeKind,
+    pack_id: Option<i64>,
+    pack_description: Option<&str>,
+    amount_raw: Option<&str>,
+    settlement_raw: Option<&str>,
+    keep_amount: Option<i64>,
+) -> Result<(PackChoice, Option<i64>, Option<String>), DocError> {
+    let description = match pack_description.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(text) => Some(clean_text(text, 120, "short description")?),
+        None => None,
+    };
+    if pack_id.is_some() && description.is_some() {
+        return Err(DocError::bad("choose a pack or a new pack description"));
+    }
+    let pack = if let Some(id) = pack_id {
+        let mut rows = db
+            .conn
+            .query("SELECT 1 FROM dividend_pack WHERE id = ?1", params![id])
+            .await
+            .map_err(map_sql)?;
+        if rows.next().await.map_err(map_sql)?.is_none() {
+            return Err(DocError::bad("unknown pack"));
+        }
+        PackChoice::Existing(id)
+    } else if let Some(desc) = description {
+        PackChoice::Create(desc)
+    } else {
+        PackChoice::None
+    };
+    if kind.proposes_journal {
+        if matches!(pack, PackChoice::None) {
+            return Err(DocError::bad("a dividend voucher needs a pack"));
+        }
+        let amount = if let Some(amount_raw) = amount_raw {
+            pounds_to_pence(amount_raw)?
+        } else {
+            keep_amount.ok_or_else(|| DocError::bad("amount is not a number of pounds"))?
+        };
+        let settlement = settlement_raw
+            .map(str::trim)
+            .filter(|s| SETTLEMENTS.contains(s))
+            .ok_or_else(|| DocError::bad("choose how the dividend is settled"))?;
+        Ok((pack, Some(amount), Some(settlement.to_string())))
+    } else if amount_raw.map(str::trim).is_some_and(|s| !s.is_empty())
+        || settlement_raw.map(str::trim).is_some_and(|s| !s.is_empty())
+    {
+        Err(DocError::bad("this type does not take an amount"))
+    } else {
+        Ok((pack, None, None))
+    }
+}
+
+struct VersionInsert<'a> {
+    document_id: i64,
+    version_no: i64,
+    type_id: i64,
+    description: &'a str,
+    document_date: &'a str,
+    pack_id: Option<i64>,
+    filename: &'a str,
+    sha: &'a str,
+    size_bytes: i64,
+    pages: Option<i64>,
+    storage: &'a str,
+    uploaded_by: i64,
+    uploaded_at: &'a str,
+    amount: Option<i64>,
+    settlement: Option<&'a str>,
+}
+
+async fn insert_version(conn: &libsql::Connection, row: VersionInsert<'_>) -> Result<(), DocError> {
+    conn.execute(
+        "INSERT INTO document_version (
+            document_id, version_no, type_id, description, document_date,
+            dividend_pack_id, original_filename, sha256, size_bytes, page_count,
+            storage_path, uploaded_by, uploaded_at, dividend_amount_pence, settlement_method
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        params![
+            row.document_id,
+            row.version_no,
+            row.type_id,
+            row.description,
+            row.document_date,
+            row.pack_id,
+            row.filename,
+            row.sha,
+            row.size_bytes,
+            row.pages,
+            row.storage,
+            row.uploaded_by,
+            row.uploaded_at,
+            row.amount,
+            row.settlement,
+        ],
+    )
+    .await
+    .map_err(map_sql)?;
+    Ok(())
+}
+
+async fn materialise_pack(
+    conn: &libsql::Connection,
+    caller: &Caller,
+    pack: PackChoice,
+    document_date: &str,
+    now: &str,
+) -> Result<Option<i64>, DocError> {
+    Ok(match pack {
+        PackChoice::Existing(id) => Some(id),
+        PackChoice::Create(desc) => {
+            Some(insert_pack(conn, caller, document_date, &desc, now).await?)
+        }
+        PackChoice::None => None,
+    })
+}
+
+async fn insert_pack(
+    conn: &libsql::Connection,
+    caller: &Caller,
+    document_date: &str,
+    short_description: &str,
+    now: &str,
+) -> Result<i64, DocError> {
+    conn.execute(
+        "INSERT INTO dividend_pack (document_date, short_description, created_by, created_at) \
+         VALUES (?1, ?2, ?3, ?4)",
+        params![document_date, short_description, caller.user.id, now],
+    )
+    .await
+    .map_err(map_sql)?;
+    last_id(conn).await
+}
+
+struct Current {
+    status: String,
+    version_id: i64,
+    version_no: i64,
+    type_id: i64,
+    description: String,
+    document_date: String,
+    dividend_pack_id: Option<i64>,
+    uploaded_by: Option<i64>,
+    dividend_amount_pence: Option<i64>,
+    settlement_method: Option<String>,
+}
+
+async fn lock_current(conn: &libsql::Connection, id: i64) -> Result<Current, DocError> {
+    let mut rows = conn
+        .query(
+            "SELECT d.status, v.id, v.version_no, v.type_id, v.description, v.document_date, \
+                    v.dividend_pack_id, v.uploaded_by, v.dividend_amount_pence, v.settlement_method \
+             FROM document d \
+             JOIN document_version v ON v.id = d.current_version_id \
+             WHERE d.id = ?1",
+            params![id],
+        )
+        .await
+        .map_err(map_sql)?;
+    let Some(row) = rows.next().await.map_err(map_sql)? else {
+        return Err(DocError::not_found());
+    };
+    Ok(Current {
+        status: row.get(0).map_err(map_sql)?,
+        version_id: row.get(1).map_err(map_sql)?,
+        version_no: row.get(2).map_err(map_sql)?,
+        type_id: row.get(3).map_err(map_sql)?,
+        description: row.get(4).map_err(map_sql)?,
+        document_date: row.get(5).map_err(map_sql)?,
+        dividend_pack_id: row.get(6).map_err(map_sql)?,
+        uploaded_by: row.get(7).map_err(map_sql)?,
+        dividend_amount_pence: row.get(8).map_err(map_sql)?,
+        settlement_method: row.get(9).map_err(map_sql)?,
+    })
+}
+
+async fn load(db: &Db, caller: &Caller, id: i64) -> Result<DocumentDetail, DocError> {
+    let mut rows = db
+        .conn
+        .query(
+            "SELECT id, status, created_at, current_version_id FROM document WHERE id = ?1",
+            params![id],
+        )
+        .await
+        .map_err(map_sql)?;
+    let Some(row) = rows.next().await.map_err(map_sql)? else {
+        return Err(DocError::not_found());
+    };
+    let id: i64 = row.get(0).map_err(map_sql)?;
+    let status: String = row.get(1).map_err(map_sql)?;
+    let created_at: String = row.get(2).map_err(map_sql)?;
+    let current_version_id: Option<i64> = row.get(3).map_err(map_sql)?;
+    let versions = load_versions(db, id).await?;
+    let current = versions.iter().find(|v| Some(v.id) == current_version_id);
+    let uploaded_by_id = current_uploaded_by(db, current_version_id).await?;
+    let actions = Actions {
+        withdraw: status == "pending" && may_withdraw(caller, uploaded_by_id),
+        reject: status == "pending" && caller.user.role == Some(Role::Approver),
+        revise: status == "revision_needed" && uploaded_by_id == Some(caller.user.id),
+        link: true,
+    };
+    let _ = current;
+    Ok(DocumentDetail {
+        display_id: display_id(id),
+        id,
+        status,
+        created_at_london: london_display(&created_at),
+        created_at,
+        current_version_id,
+        versions,
+        links: load_links(db, id).await?,
+        rejection: load_rejection(db, &display_id(id)).await?,
+        actions,
+    })
+}
+
+async fn current_uploaded_by(db: &Db, version_id: Option<i64>) -> Result<Option<i64>, DocError> {
+    let Some(version_id) = version_id else {
+        return Ok(None);
+    };
+    let mut rows = db
+        .conn
+        .query(
+            "SELECT uploaded_by FROM document_version WHERE id = ?1",
+            params![version_id],
+        )
+        .await
+        .map_err(map_sql)?;
+    let Some(row) = rows.next().await.map_err(map_sql)? else {
+        return Ok(None);
+    };
+    Ok(row.get(0).map_err(map_sql)?)
+}
+
+async fn load_versions(db: &Db, id: i64) -> Result<Vec<VersionJson>, DocError> {
+    let mut rows = db
+        .conn
+        .query(
+            "SELECT v.id, v.version_no, v.type_id, t.name, t.code, v.description, v.document_date, \
+                    v.original_filename, v.sha256, v.size_bytes, v.page_count, u.username, v.uploaded_at, \
+                    v.dividend_pack_id, p.document_date, p.short_description, v.settlement_method, \
+                    v.dividend_amount_pence \
+             FROM document_version v \
+             JOIN document_type t ON t.id = v.type_id \
+             LEFT JOIN dividend_pack p ON p.id = v.dividend_pack_id \
+             LEFT JOIN users u ON u.id = v.uploaded_by \
+             WHERE v.document_id = ?1 \
+             ORDER BY v.version_no",
+            params![id],
+        )
+        .await
+        .map_err(map_sql)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await.map_err(map_sql)? {
+        let pack_date: Option<String> = row.get(14).map_err(map_sql)?;
+        let pack_desc: Option<String> = row.get(15).map_err(map_sql)?;
+        let pack_label = match (pack_date, pack_desc) {
+            (Some(date), Some(desc)) => Some(format!("{date} {desc}")),
+            _ => None,
+        };
+        let uploaded_at: String = row.get(12).map_err(map_sql)?;
+        let amount: Option<i64> = row.get(17).map_err(map_sql)?;
+        out.push(VersionJson {
+            id: row.get(0).map_err(map_sql)?,
+            version_no: row.get(1).map_err(map_sql)?,
+            type_id: row.get(2).map_err(map_sql)?,
+            type_name: row.get(3).map_err(map_sql)?,
+            type_code: row.get(4).map_err(map_sql)?,
+            description: row.get(5).map_err(map_sql)?,
+            document_date: row.get(6).map_err(map_sql)?,
+            original_filename: row.get(7).map_err(map_sql)?,
+            sha256: row.get(8).map_err(map_sql)?,
+            size_bytes: row.get(9).map_err(map_sql)?,
+            page_count: row.get(10).map_err(map_sql)?,
+            uploaded_by: row.get(11).map_err(map_sql)?,
+            uploaded_at_london: london_display(&uploaded_at),
+            uploaded_at,
+            dividend_pack_id: row.get(13).map_err(map_sql)?,
+            pack_label,
+            settlement_method: row.get(16).map_err(map_sql)?,
+            has_amount: amount.is_some(),
+        });
+    }
+    Ok(out)
+}
+
+async fn load_links(db: &Db, id: i64) -> Result<Vec<LinkJson>, DocError> {
+    let mut rows = db
+        .conn
+        .query(
+            "SELECT id, to_document_id, to_journal_id, created_at FROM document_link \
+             WHERE from_document_id = ?1 ORDER BY id",
+            params![id],
+        )
+        .await
+        .map_err(map_sql)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await.map_err(map_sql)? {
+        let to_document_id: Option<i64> = row.get(1).map_err(map_sql)?;
+        let to_journal_id: Option<i64> = row.get(2).map_err(map_sql)?;
+        let created_at: String = row.get(3).map_err(map_sql)?;
+        out.push(LinkJson {
+            id: row.get(0).map_err(map_sql)?,
+            to_document_display_id: to_document_id.map(display_id),
+            to_document_id,
+            to_journal_display_id: to_journal_id.map(journal_display_id),
+            to_journal_id,
+            created_at_london: london_display(&created_at),
+            created_at,
+        });
+    }
+    Ok(out)
+}
+
+async fn load_rejection(db: &Db, target: &str) -> Result<Option<RejectionJson>, DocError> {
+    let mut rows = db
+        .conn
+        .query(
+            "SELECT reason, actor_name, at_utc FROM audit_event \
+             WHERE event_type = 'reject' AND target = ?1 \
+             ORDER BY seq DESC LIMIT 1",
+            params![target],
+        )
+        .await
+        .map_err(map_sql)?;
+    let Some(row) = rows.next().await.map_err(map_sql)? else {
+        return Ok(None);
+    };
+    let reason: Option<String> = row.get(0).map_err(map_sql)?;
+    let by: String = row.get(1).map_err(map_sql)?;
+    let at: String = row.get(2).map_err(map_sql)?;
+    Ok(Some(RejectionJson {
+        reason: reason.unwrap_or_default(),
+        by,
+        at_london: london_display(&at),
+        at,
+    }))
+}
+
+async fn query_types(db: &Db) -> Result<Vec<TypeRow>, DocError> {
+    let mut rows = db
+        .conn
+        .query(
+            "SELECT id, name, code, folder_rule, proposes_journal FROM document_type \
+             WHERE retired_at IS NULL ORDER BY id",
+            (),
+        )
+        .await
+        .map_err(map_sql)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await.map_err(map_sql)? {
+        let proposes: i64 = row.get(4).map_err(map_sql)?;
+        out.push(TypeRow {
+            id: row.get(0).map_err(map_sql)?,
+            name: row.get(1).map_err(map_sql)?,
+            code: row.get(2).map_err(map_sql)?,
+            folder_rule: row.get(3).map_err(map_sql)?,
+            proposes_journal: proposes != 0,
+        });
+    }
+    Ok(out)
+}
+
+async fn query_packs(db: &Db) -> Result<Vec<PackRow>, DocError> {
+    let mut rows = db
+        .conn
+        .query(
+            "SELECT id, document_date, short_description FROM dividend_pack ORDER BY id DESC",
+            (),
+        )
+        .await
+        .map_err(map_sql)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await.map_err(map_sql)? {
+        let document_date: String = row.get(1).map_err(map_sql)?;
+        let short_description: String = row.get(2).map_err(map_sql)?;
+        out.push(PackRow {
+            id: row.get(0).map_err(map_sql)?,
+            label: format!("{document_date} {short_description}"),
+            document_date,
+            short_description,
+        });
+    }
+    Ok(out)
+}
+
+async fn write_event(
+    conn: &libsql::Connection,
+    caller: &Caller,
+    event_type: &str,
+    target: &str,
+    reason: Option<String>,
+    detail: Value,
+    now: &str,
+) -> Result<(), DocError> {
+    audit_chain::write_audit(
+        conn,
+        NewAudit {
+            event_type: event_type.to_string(),
+            actor_user_id: Some(caller.user.id),
+            actor_name: caller.user.username.clone(),
+            target: Some(target.to_string()),
+            reason,
+            detail: Some(detail.to_string()),
+            at_utc: now.to_string(),
+        },
+    )
+    .await
+    .map_err(|err| {
+        tracing::error!("audit write failed: {err:#}");
+        DocError::internal()
+    })?;
+    Ok(())
+}
+
+async fn write_pdf(dir: &Path, sha: &str, bytes: &[u8]) -> Result<PathBuf, DocError> {
+    tokio::fs::create_dir_all(dir).await.map_err(|err| {
+        tracing::error!("document dir: {err}");
+        DocError::internal()
+    })?;
+    let path = dir.join(format!("{sha}.pdf"));
+    if tokio::fs::try_exists(&path).await.unwrap_or(false) {
+        return Ok(path);
+    }
+    let tmp = dir.join(format!("{sha}.pdf.part"));
+    tokio::fs::write(&tmp, bytes).await.map_err(|err| {
+        tracing::error!("document write: {err}");
+        DocError::internal()
+    })?;
+    tokio::fs::rename(&tmp, &path).await.map_err(|err| {
+        tracing::error!("document rename: {err}");
+        DocError::internal()
+    })?;
+    Ok(path)
+}
+
+async fn begin(conn: &libsql::Connection) -> Result<(), DocError> {
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .await
+        .map_err(map_sql)?;
+    Ok(())
+}
+
+async fn commit(conn: &libsql::Connection) -> Result<(), DocError> {
+    conn.execute_batch("COMMIT").await.map_err(map_sql)?;
+    Ok(())
+}
+
+async fn rollback(conn: &libsql::Connection) {
+    let _ = conn.execute_batch("ROLLBACK").await;
+}
+
+async fn last_id(conn: &libsql::Connection) -> Result<i64, DocError> {
+    let mut rows = conn
+        .query("SELECT last_insert_rowid()", ())
+        .await
+        .map_err(map_sql)?;
+    let row = rows
+        .next()
+        .await
+        .map_err(map_sql)?
+        .ok_or_else(DocError::internal)?;
+    row.get(0).map_err(map_sql)
+}
+
+fn now_utc() -> String {
+    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+fn clean_text(raw: &str, max: usize, label: &'static str) -> Result<String, DocError> {
+    let text = raw.trim();
+    if text.is_empty() || text.chars().any(|c| c.is_control()) || text.chars().count() > max {
+        let message = match label {
+            "description" => "description is required",
+            "reason" => "a reason is required",
+            "type name" => "type name is required",
+            "short description" => "short description is required",
+            _ => "that text is not allowed",
+        };
+        return Err(DocError::bad(message));
+    }
+    Ok(text.to_string())
+}
+
+fn clean_date(raw: &str) -> Result<String, DocError> {
+    let text = raw.trim();
+    if NaiveDate::parse_from_str(text, "%Y-%m-%d").is_err() {
+        return Err(DocError::bad("document date must be YYYY-MM-DD"));
+    }
+    Ok(text.to_string())
+}
+
+fn pounds_to_pence(raw: &str) -> Result<i64, DocError> {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with('-') || s.starts_with('+') {
+        return Err(DocError::bad("amount is not a number of pounds"));
+    }
+    let (whole, frac) = match s.split_once('.') {
+        Some((whole, frac)) => (whole, frac),
+        None => (s, ""),
+    };
+    if whole.is_empty()
+        || !whole.chars().all(|c| c.is_ascii_digit())
+        || frac.len() > 2
+        || !frac.chars().all(|c| c.is_ascii_digit())
+    {
+        return Err(DocError::bad("amount is not a number of pounds"));
+    }
+    let pounds: i64 = whole
+        .parse()
+        .map_err(|_| DocError::bad("amount is not a number of pounds"))?;
+    let frac_padded = format!("{frac:0<2}");
+    let pence: i64 = frac_padded[..2]
+        .parse()
+        .map_err(|_| DocError::bad("amount is not a number of pounds"))?;
+    let total = pounds
+        .checked_mul(100)
+        .and_then(|n| n.checked_add(pence))
+        .ok_or_else(|| DocError::bad("amount is not a number of pounds"))?;
+    if total <= 0 {
+        return Err(DocError::bad("amount is not a number of pounds"));
+    }
+    Ok(total)
+}
+
+fn folder_for(rule: &str, name: &str) -> Result<String, DocError> {
+    if !FOLDER_RULES.contains(&rule) {
+        return Err(DocError::bad("folder rule is not one of the templates"));
+    }
+    if rule == "<Name>/<YYYY>/" {
+        let clean = folder_name(name)?;
+        Ok(format!("{clean}/<YYYY>/"))
+    } else {
+        Ok(rule.to_string())
+    }
+}
+
+fn folder_name(name: &str) -> Result<String, DocError> {
+    let mut out = String::new();
+    for c in name.chars() {
+        if matches!(c, '"' | '*' | ':' | '<' | '>' | '?' | '/' | '\\' | '|') {
+            continue;
+        }
+        out.push(c);
+    }
+    let out = out.trim().to_string();
+    if out.is_empty() {
+        Err(DocError::bad("type name is required"))
+    } else {
+        Ok(out)
+    }
+}
+
+fn code_from_name(name: &str) -> String {
+    let mut out = String::new();
+    let mut prev_us = false;
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+            prev_us = false;
+        } else if !prev_us && !out.is_empty() {
+            out.push('_');
+            prev_us = true;
+        }
+    }
+    out.trim_matches('_').to_string()
+}
+
+fn safe_store_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let mut out = String::new();
+    for c in base.chars() {
+        if c.is_control() || matches!(c, '"' | '\\' | ';') {
+            continue;
+        }
+        out.push(c);
+        if out.chars().count() >= 180 {
+            break;
+        }
+    }
+    let out = out.trim().to_string();
+    if out.is_empty() {
+        "document.pdf".into()
+    } else {
+        out
+    }
+}
+
+fn header_filename(name: &str) -> String {
+    let stored = safe_store_name(name);
+    let ascii: String = stored
+        .chars()
+        .filter(|c| c.is_ascii() && !c.is_control() && *c != '"' && *c != '\\')
+        .collect();
+    if ascii.is_empty() {
+        "document.pdf".into()
+    } else {
+        ascii
+    }
+}
+
+fn pdf_parsed(bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    text.contains("startxref")
+        && text.contains("%%EOF")
+        && (text.contains("endobj") || text.contains("endstream"))
+}
+
+fn has_pdf_token(bytes: &[u8], token: &[u8]) -> bool {
+    bytes.windows(token.len()).enumerate().any(|(i, window)| {
+        if window != token {
+            return false;
+        }
+        !matches!(
+            bytes.get(i + token.len()).copied(),
+            Some(b) if b.is_ascii_alphanumeric()
+        )
+    })
+}
+
+fn has_signature(bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    text.contains("/Type /Sig") || text.contains("/Type/Sig")
+}
+
+fn page_count(bytes: &[u8]) -> Option<i64> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut count = 0i64;
+    let mut rest = text.as_ref();
+    while let Some(index) = rest.find("/Type") {
+        let after = rest[index + 5..].trim_start();
+        if after.starts_with("/Pages") {
+        } else if after.starts_with("/Page") {
+            count += 1;
+        }
+        rest = &rest[index + 5..];
+    }
+    if count > 0 {
+        Some(count)
+    } else {
+        None
+    }
+}
+
+fn map_sql(err: impl std::fmt::Display) -> DocError {
+    let msg = err.to_string();
+    tracing::error!("document sql: {msg}");
+    if msg.contains("UNIQUE") {
+        DocError::conflict("that record already exists")
+    } else if msg.contains("refused:") {
+        DocError::conflict("that change is not allowed")
+    } else {
+        DocError::internal()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access::{Caller, SignInRoute};
+    use crate::auth::{self, Role};
+    use crate::crypto::Crypto;
+    use crate::db::Db;
+    use axum::http::Method;
+    use base64::engine::general_purpose::STANDARD as B64STD;
+    use base64::Engine;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const MINIMAL_PDF: &[u8] = b"%PDF-1.4\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Count 1 /Kids [3 0 R] >>\nendobj\n\
+3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n\
+trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n0\n%%EOF\n";
+
+    async fn test_db() -> Db {
+        let crypto = Crypto::from_b64(&B64STD.encode([7u8; 32])).unwrap();
+        let database = libsql::Builder::new_local(":memory:")
+            .build()
+            .await
+            .unwrap();
+        let conn = database.connect().unwrap();
+        crate::migrate::run(&conn).await.unwrap();
+        Db {
+            conn: std::sync::Arc::new(conn),
+            crypto,
+        }
+    }
+
+    async fn user_with_role(
+        db: &Db,
+        username: &str,
+        role: Option<&str>,
+        admin: i64,
+    ) -> crate::auth::User {
+        let id = auth::create_user(db, username, "a-strong-password")
+            .await
+            .unwrap();
+        db.conn
+            .execute(
+                "UPDATE users SET role = ?1, is_admin = ?2 WHERE id = ?3",
+                params![role, admin, id],
+            )
+            .await
+            .unwrap();
+        auth::find_user_by_id(db, id).await.unwrap().unwrap()
+    }
+
+    fn caller(user: crate::auth::User) -> Caller {
+        Caller {
+            user,
+            sign_in: SignInRoute::TallySession,
+        }
+    }
+
+    static TEMPS: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir() -> PathBuf {
+        let n = TEMPS.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("tally-c3-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    async fn type_id(db: &Db, code: &str) -> i64 {
+        let mut rows = db
+            .conn
+            .query(
+                "SELECT id FROM document_type WHERE code = ?1",
+                params![code],
+            )
+            .await
+            .unwrap();
+        rows.next().await.unwrap().unwrap().get(0).unwrap()
+    }
+
+    fn upload_minutes(type_id: i64, name: &str) -> UploadInput {
+        UploadInput {
+            filename: name.into(),
+            bytes: MINIMAL_PDF.to_vec(),
+            type_id,
+            description: "Synthetic test record".into(),
+            document_date: "2026-12-16".into(),
+            dividend_pack_id: None,
+            pack_description: None,
+            dividend_amount: None,
+            settlement_method: None,
+        }
+    }
+
+    #[test]
+    fn london_shows_gmt_in_winter_and_bst_in_summer() {
+        assert_eq!(
+            london_display("2026-12-16T14:05:00Z").as_deref(),
+            Some("16 Dec 2026 14:05 GMT")
+        );
+        assert_eq!(
+            london_display("2026-07-01T12:00:00Z").as_deref(),
+            Some("1 Jul 2026 13:00 BST")
+        );
+    }
+
+    #[test]
+    fn size_cap_refuses_an_empty_file_and_a_file_over_25_mib() {
+        assert_eq!(check_size(0).unwrap_err().message, "pdf only");
+        assert!(check_size(MAX_PDF_BYTES).is_ok());
+        assert_eq!(
+            check_size(MAX_PDF_BYTES + 1).unwrap_err().message,
+            "file is over the 25 MiB cap"
+        );
+    }
+
+    #[test]
+    fn non_pdf_encrypted_and_signed_files_are_refused() {
+        assert_eq!(inspect_pdf(b"not a pdf").unwrap_err().message, "pdf only");
+        assert_eq!(inspect_pdf(MINIMAL_PDF).unwrap(), Some(1));
+        let mut encrypted = MINIMAL_PDF.to_vec();
+        encrypted.extend_from_slice(b"\n/Encrypt 9 0 R\n");
+        assert_eq!(
+            inspect_pdf(&encrypted).unwrap_err().message,
+            "encrypted pdf"
+        );
+        let mut signed = MINIMAL_PDF.to_vec();
+        signed.extend_from_slice(b"\n/ByteRange [0 0 0 0]\n");
+        assert_eq!(inspect_pdf(&signed).unwrap_err().message, "signed pdf");
+        let mut typed = MINIMAL_PDF.to_vec();
+        typed.extend_from_slice(b"\n/Type /Sig\n");
+        assert_eq!(inspect_pdf(&typed).unwrap_err().message, "signed pdf");
+        assert_eq!(
+            inspect_pdf(b"%PDF-1.4\nhello").unwrap_err().message,
+            "could not parse pdf"
+        );
+    }
+
+    #[test]
+    fn content_disposition_strips_header_breaks() {
+        let header = content_disposition("minute\".pdf\r\nX: y", false);
+        assert!(header.starts_with("attachment; filename=\""));
+        assert!(!header.contains('\n'));
+        assert!(!header.contains('\r'));
+        assert_eq!(header.matches('"').count(), 2);
+    }
+
+    #[tokio::test]
+    async fn da01_to_da05_upload_list_and_visibility() {
+        let db = test_db().await;
+        let dir = temp_dir();
+        let preparer = caller(user_with_role(&db, "finance-preparer", Some("preparer"), 0).await);
+        let approver = caller(user_with_role(&db, "john", Some("approver"), 1).await);
+        let reader = caller(user_with_role(&db, "finance-ro", None, 0).await);
+        let plain = caller(user_with_role(&db, "finance-categorise", None, 1).await);
+
+        let types = list_types(&db, &preparer).await.unwrap();
+        let names: Vec<_> = types.types.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "Board minutes",
+                "Written resolutions",
+                "Dividend vouchers",
+                "Interim and management accounts",
+                "Director's loan statements",
+            ]
+        );
+
+        let minutes = type_id(&db, "board_minutes").await;
+        let doc = upload(&db, &dir, &preparer, upload_minutes(minutes, "minute.pdf"))
+            .await
+            .unwrap();
+        assert!(doc.display_id.starts_with("D-"));
+        assert_eq!(doc.versions[0].type_name, "Board minutes");
+        assert_eq!(doc.versions[0].original_filename, "minute.pdf");
+        assert_eq!(doc.versions[0].description, "Synthetic test record");
+        assert_eq!(
+            doc.versions[0].uploaded_by.as_deref(),
+            Some("finance-preparer")
+        );
+        assert!(
+            doc.versions[0]
+                .uploaded_at_london
+                .as_deref()
+                .unwrap()
+                .contains("GMT")
+                || doc.versions[0]
+                    .uploaded_at_london
+                    .as_deref()
+                    .unwrap()
+                    .contains("BST")
+        );
+        let stored = mail_safe::sha256_hex(MINIMAL_PDF);
+        assert_eq!(doc.versions[0].sha256, stored);
+        assert!(dir.join(format!("{stored}.pdf")).is_file());
+
+        let johns = upload(&db, &dir, &approver, upload_minutes(minutes, "john.pdf"))
+            .await
+            .unwrap();
+        assert_eq!(johns.versions[0].uploaded_by.as_deref(), Some("john"));
+
+        let listed = list_documents(&db, &approver, None).await.unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(list_documents(&db, &reader, None).await.is_err());
+        assert!(get_document(&db, &plain, doc.id).await.is_err());
+        assert!(read_file(&db, &dir, &reader, doc.id, None).await.is_err());
+        let file = read_file(&db, &dir, &preparer, doc.id, None).await.unwrap();
+        assert_eq!(file.bytes, MINIMAL_PDF);
+
+        assert!(!can_open(reader.user.role));
+        assert!(can_open(preparer.user.role));
+        assert!(crate::access::gate(
+            true,
+            None,
+            &Method::GET,
+            "/api/documents/waiting-count"
+        ));
+        assert!(!crate::access::gate(
+            true,
+            None,
+            &Method::GET,
+            "/api/documents"
+        ));
+        for path in [
+            "/api/documents",
+            "/api/documents/1/versions",
+            "/api/documents/1/withdraw",
+            "/api/documents/1/reject",
+            "/api/documents/types",
+            "/api/documents/packs",
+            "/api/documents/1/links",
+        ] {
+            assert!(
+                !crate::middleware::read_only_refuses(0, Some(Role::Preparer), &Method::POST, path),
+                "{path}"
+            );
+            assert!(
+                crate::middleware::read_only_refuses(0, None, &Method::POST, path),
+                "{path}"
+            );
+            assert!(!crate::access::gate(
+                false,
+                Some(Role::Preparer),
+                &Method::POST,
+                path
+            ));
+        }
+        assert!(crate::access::preparer_refused_on_approve(
+            Some(Role::Preparer),
+            "/api/documents/1/approve"
+        ));
+        assert!(!crate::access::preparer_refused_on_approve(
+            Some(Role::Approver),
+            "/api/documents/1/approve"
+        ));
+    }
+
+    #[tokio::test]
+    async fn da03_both_roles_add_a_type_and_it_is_logged() {
+        let db = test_db().await;
+        let preparer = caller(user_with_role(&db, "finance-preparer", Some("preparer"), 0).await);
+        let approver = caller(user_with_role(&db, "john", Some("approver"), 1).await);
+        add_type(
+            &db,
+            &approver,
+            NewType {
+                name: "Synthetic test record contracts".into(),
+                folder_rule: "<Name>/<YYYY>/".into(),
+                proposes_journal: false,
+            },
+        )
+        .await
+        .unwrap();
+        add_type(
+            &db,
+            &preparer,
+            NewType {
+                name: "Synthetic test record letters".into(),
+                folder_rule: "Board Minutes/<YYYY>/".into(),
+                proposes_journal: false,
+            },
+        )
+        .await
+        .unwrap();
+        let types = list_types(&db, &preparer).await.unwrap();
+        assert!(types
+            .types
+            .iter()
+            .any(|t| t.name == "Synthetic test record contracts"));
+        assert!(types
+            .types
+            .iter()
+            .any(|t| t.name == "Synthetic test record letters"));
+        assert!(types
+            .types
+            .iter()
+            .any(|t| t.folder_rule == "Synthetic test record contracts/<YYYY>/"));
+        let mut rows = db
+            .conn
+            .query(
+                "SELECT actor_name, at_utc FROM audit_event WHERE event_type = 'type_added' ORDER BY seq",
+                (),
+            )
+            .await
+            .unwrap();
+        let first = rows.next().await.unwrap().unwrap();
+        let actor: String = first.get(0).unwrap();
+        let at: String = first.get(1).unwrap();
+        assert_eq!(actor, "john");
+        assert!(
+            london_display(&at).unwrap().contains("GMT")
+                || london_display(&at).unwrap().contains("BST")
+        );
+        let second = rows.next().await.unwrap().unwrap();
+        let actor: String = second.get(0).unwrap();
+        assert_eq!(actor, "finance-preparer");
+        assert!(add_type(
+            &db,
+            &preparer,
+            NewType {
+                name: "Nope".into(),
+                folder_rule: "Anywhere/<YYYY>/".into(),
+                proposes_journal: false,
+            },
+        )
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn da15_withdraw_keeps_the_record() {
+        let db = test_db().await;
+        let dir = temp_dir();
+        let preparer = caller(user_with_role(&db, "finance-preparer", Some("preparer"), 0).await);
+        let approver = caller(user_with_role(&db, "john", Some("approver"), 1).await);
+        let minutes = type_id(&db, "board_minutes").await;
+        let theirs = upload(&db, &dir, &preparer, upload_minutes(minutes, "a.pdf"))
+            .await
+            .unwrap();
+        let mine = upload(&db, &dir, &approver, upload_minutes(minutes, "b.pdf"))
+            .await
+            .unwrap();
+        assert!(withdraw(&db, &approver, theirs.id).await.is_err());
+        let withdrawn = withdraw(&db, &preparer, theirs.id).await.unwrap();
+        assert_eq!(withdrawn.status, "withdrawn");
+        assert_eq!(withdrawn.versions.len(), 1);
+        let own = withdraw(&db, &approver, mine.id).await.unwrap();
+        assert_eq!(own.status, "withdrawn");
+        let mut rows = db
+            .conn
+            .query("SELECT COUNT(*) FROM document_version", ())
+            .await
+            .unwrap();
+        let n: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();
+        assert_eq!(n, 2);
+    }
+
+    #[tokio::test]
+    async fn da16_reject_needs_a_reason_and_revise_keeps_every_hash() {
+        let db = test_db().await;
+        let dir = temp_dir();
+        let preparer = caller(user_with_role(&db, "finance-preparer", Some("preparer"), 0).await);
+        let approver = caller(user_with_role(&db, "john", Some("approver"), 1).await);
+        let minutes = type_id(&db, "board_minutes").await;
+        let doc = upload(&db, &dir, &preparer, upload_minutes(minutes, "a.pdf"))
+            .await
+            .unwrap();
+        let first_hash = doc.versions[0].sha256.clone();
+        assert_eq!(
+            reject(&db, &approver, doc.id, "  ")
+                .await
+                .err()
+                .unwrap()
+                .message,
+            "a reason is required"
+        );
+        assert!(reject(&db, &preparer, doc.id, "Synthetic test record")
+            .await
+            .is_err());
+        let rejected = reject(&db, &approver, doc.id, "Synthetic test record")
+            .await
+            .unwrap();
+        assert_eq!(rejected.status, "revision_needed");
+        assert_eq!(
+            rejected.rejection.as_ref().unwrap().reason,
+            "Synthetic test record"
+        );
+        assert!(revise(
+            &db,
+            &dir,
+            &approver,
+            doc.id,
+            ReviseInput {
+                filename: "b.pdf".into(),
+                bytes: MINIMAL_PDF.to_vec(),
+                type_id: None,
+                description: None,
+                document_date: None,
+                dividend_pack_id: None,
+                pack_description: None,
+                dividend_amount: None,
+                settlement_method: None,
+            },
+        )
+        .await
+        .is_err());
+        let mut revised_bytes = MINIMAL_PDF.to_vec();
+        revised_bytes.extend_from_slice(b"% comment\n");
+        let revised = revise(
+            &db,
+            &dir,
+            &preparer,
+            doc.id,
+            ReviseInput {
+                filename: "b.pdf".into(),
+                bytes: revised_bytes.clone(),
+                type_id: None,
+                description: Some("Synthetic test record revised".into()),
+                document_date: None,
+                dividend_pack_id: None,
+                pack_description: None,
+                dividend_amount: None,
+                settlement_method: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(revised.status, "pending");
+        assert_eq!(revised.versions.len(), 2);
+        assert_eq!(revised.versions[0].sha256, first_hash);
+        assert_eq!(
+            revised.versions[1].sha256,
+            mail_safe::sha256_hex(&revised_bytes)
+        );
+        assert_ne!(revised.versions[0].sha256, revised.versions[1].sha256);
+        assert_eq!(revised.current_version_id, Some(revised.versions[1].id));
+        let chain = audit_chain::check(&db.conn).await.unwrap();
+        assert!(chain.audit_ok);
+    }
+
+    #[tokio::test]
+    async fn da19_delete_is_refused_and_rows_remain() {
+        let db = test_db().await;
+        let dir = temp_dir();
+        let preparer = caller(user_with_role(&db, "finance-preparer", Some("preparer"), 0).await);
+        let minutes = type_id(&db, "board_minutes").await;
+        let doc = upload(&db, &dir, &preparer, upload_minutes(minutes, "a.pdf"))
+            .await
+            .unwrap();
+        for sql in [
+            "DELETE FROM document WHERE id = 1",
+            "DELETE FROM document_version WHERE id = 1",
+            "DELETE FROM document_type WHERE id = 1",
+            "DELETE FROM audit_event WHERE seq = 1",
+        ] {
+            let err = db.conn.execute(sql, ()).await.unwrap_err();
+            let text = err.to_string();
+            assert!(text.contains("refused"), "{sql}: {text}");
+        }
+        let still = get_document(&db, &preparer, doc.id).await.unwrap();
+        assert_eq!(still.versions.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn dividend_pack_is_required_on_a_voucher_and_links_do_not_post() {
+        let db = test_db().await;
+        let dir = temp_dir();
+        let preparer = caller(user_with_role(&db, "finance-preparer", Some("preparer"), 0).await);
+        let voucher = type_id(&db, "dividend_voucher").await;
+        let minutes = type_id(&db, "board_minutes").await;
+        let missing = upload(
+            &db,
+            &dir,
+            &preparer,
+            UploadInput {
+                filename: "v.pdf".into(),
+                bytes: MINIMAL_PDF.to_vec(),
+                type_id: voucher,
+                description: "Synthetic test record".into(),
+                document_date: "2026-12-16".into(),
+                dividend_pack_id: None,
+                pack_description: None,
+                dividend_amount: Some("1.00".into()),
+                settlement_method: Some("Credited to director's loan".into()),
+            },
+        )
+        .await;
+        assert!(missing.is_err());
+        let pack = add_pack(
+            &db,
+            &preparer,
+            NewPack {
+                document_date: "2026-12-16".into(),
+                short_description: "Synthetic test record".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(pack.label, "2026-12-16 Synthetic test record");
+        let doc = upload(
+            &db,
+            &dir,
+            &preparer,
+            UploadInput {
+                filename: "v.pdf".into(),
+                bytes: MINIMAL_PDF.to_vec(),
+                type_id: voucher,
+                description: "Synthetic test record".into(),
+                document_date: "2026-12-16".into(),
+                dividend_pack_id: Some(pack.id),
+                pack_description: None,
+                dividend_amount: Some("1.00".into()),
+                settlement_method: Some("Credited to director's loan".into()),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(doc.versions[0].dividend_pack_id, Some(pack.id));
+        assert_eq!(
+            doc.versions[0].settlement_method.as_deref(),
+            Some("Credited to director's loan")
+        );
+        assert!(doc.versions[0].has_amount);
+        let minute = upload(&db, &dir, &preparer, upload_minutes(minutes, "m.pdf"))
+            .await
+            .unwrap();
+        db.conn
+            .execute(
+                "UPDATE document SET status = 'approved' WHERE id = ?1",
+                params![minute.id],
+            )
+            .await
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO journal (journal_date, narration, status, source, prepared_at) \
+                 VALUES ('2026-12-16', 'Synthetic test record', 'proposed', 'manual', '2026-12-16T00:00:00Z')",
+                (),
+            )
+            .await
+            .unwrap();
+        let linked = add_link(
+            &db,
+            &preparer,
+            minute.id,
+            NewLink {
+                to_document_id: Some(doc.id),
+                to_journal_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(linked.status, "approved");
+        assert_eq!(linked.links.len(), 1);
+        assert_eq!(
+            linked.links[0].to_document_display_id.as_deref(),
+            Some(doc.display_id.as_str())
+        );
+        let linked = add_link(
+            &db,
+            &preparer,
+            minute.id,
+            NewLink {
+                to_document_id: None,
+                to_journal_id: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            linked.links[1].to_journal_display_id.as_deref(),
+            Some("J-000001")
+        );
+        let mut rows = db
+            .conn
+            .query("SELECT COUNT(*) FROM journal_line", ())
+            .await
+            .unwrap();
+        let lines: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();
+        assert_eq!(lines, 0);
+        let mut rows = db
+            .conn
+            .query("SELECT status FROM journal WHERE id = 1", ())
+            .await
+            .unwrap();
+        let status: String = rows.next().await.unwrap().unwrap().get(0).unwrap();
+        assert_eq!(status, "proposed");
+    }
+}

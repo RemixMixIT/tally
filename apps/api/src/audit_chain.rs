@@ -120,6 +120,25 @@ pub async fn append_approval(conn: &Connection, event: NewApproval) -> Result<i6
 }
 
 pub async fn append_audit(conn: &Connection, event: NewAudit) -> Result<i64> {
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .await
+        .context("begin audit insert")?;
+    match write_audit(conn, event).await {
+        Ok(id) => {
+            conn.execute_batch("COMMIT")
+                .await
+                .context("commit chain row")?;
+            Ok(id)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK").await;
+            Err(err)
+        }
+    }
+}
+
+/// Insert one audit row on the caller's transaction. Does not begin or commit.
+pub async fn write_audit(conn: &Connection, event: NewAudit) -> Result<i64> {
     let (prev, seq) = next_link(conn, "audit_event").await?;
     let seq_s = seq.to_string();
     let actor_id = opt_num(event.actor_user_id);
@@ -135,30 +154,36 @@ pub async fn append_audit(conn: &Connection, event: NewAudit) -> Result<i64> {
         &prev,
     );
     let row_hash = chain_hash(&canonical);
-    conn.execute_batch("BEGIN IMMEDIATE")
+    conn.execute(
+        "INSERT INTO audit_event (
+            seq, event_type, actor_user_id, actor_name, target, reason, detail,
+            at_utc, prev_hash, row_hash
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            seq,
+            event.event_type,
+            event.actor_user_id,
+            event.actor_name,
+            event.target,
+            event.reason,
+            event.detail,
+            event.at_utc,
+            prev,
+            row_hash,
+        ],
+    )
+    .await
+    .context("insert chain row")?;
+    let mut rows = conn
+        .query("SELECT last_insert_rowid()", ())
         .await
-        .context("begin audit insert")?;
-    let inserted = conn
-        .execute(
-            "INSERT INTO audit_event (
-                seq, event_type, actor_user_id, actor_name, target, reason, detail,
-                at_utc, prev_hash, row_hash
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![
-                seq,
-                event.event_type,
-                event.actor_user_id,
-                event.actor_name,
-                event.target,
-                event.reason,
-                event.detail,
-                event.at_utc,
-                prev,
-                row_hash,
-            ],
-        )
-        .await;
-    finish_insert(conn, inserted).await
+        .context("read inserted chain id")?;
+    let id: i64 = rows
+        .next()
+        .await?
+        .context("insert produced no id")?
+        .get(0)?;
+    Ok(id)
 }
 
 pub async fn check(conn: &Connection) -> Result<ChainStatus> {

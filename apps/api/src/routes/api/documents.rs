@@ -1,13 +1,15 @@
-//! Document routes. C1 decides who may call them. Lists, upload, and approval
-//! records are later jobs. The waiting count is live: pending documents and
-//! proposed journals, or zero when those tables are not there yet.
+//! Document routes. C1 decides who may call them. C3 stores the file, the
+//! versions, the types, and the links. Approve stays refused: it is a later job.
 
 use crate::access::{self, Caller};
+use crate::doc_store::{self, DocError, NewLink, NewPack, NewType, ReviseInput, UploadInput};
 use crate::AppState;
-use axum::extract::{Extension, State};
-use axum::http::StatusCode;
+use axum::extract::{DefaultBodyLimit, Extension, Multipart, Path, Query, State};
+use axum::http::{header, StatusCode};
+use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -15,42 +17,353 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
         .route("/waiting-count", get(waiting_count))
         .route("/step-up", axum::routing::post(super::step_up::post))
-        .route("/", get(collection))
+        .route("/types", get(list_types).post(add_type))
+        .route("/packs", get(list_packs).post(add_pack))
+        .route("/", get(list_documents).post(upload))
+        .route("/{id}/file/{version_id}", get(file_version))
+        .route("/{id}/file", get(file_current))
+        .route("/{id}/versions", axum::routing::post(revise))
+        .route("/{id}/withdraw", axum::routing::post(withdraw))
+        .route("/{id}/reject", axum::routing::post(reject))
+        .route("/{id}/links", axum::routing::post(add_link))
+        .route("/{id}", get(detail).delete(no_delete))
         .fallback(not_built)
         .route_layer(axum::middleware::from_fn_with_state(
             state,
             access::require_named_tally_user,
         ))
+        // 25 MiB file plus the multipart wrapper. The store still refuses past the cap.
+        .layer(DefaultBodyLimit::max(26 * 1024 * 1024))
 }
 
 async fn waiting_count(
     State(state): State<Arc<AppState>>,
-    Extension(_caller): Extension<Caller>,
+    Extension(caller): Extension<Caller>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let (documents, journals) = access::waiting_counts(&state.db).await.map_err(internal)?;
     Ok(Json(json!({
         "documents_waiting": documents,
         "journals_waiting": journals,
+        "can_open": doc_store::can_open(caller.user.role),
     })))
 }
 
-async fn collection(
+#[derive(Deserialize)]
+struct ListQuery {
+    status: Option<String>,
+}
+
+async fn list_documents(
+    State(state): State<Arc<AppState>>,
     Extension(caller): Extension<Caller>,
-) -> Result<Json<Value>, (StatusCode, &'static str)> {
-    access::require_document_role(&caller)?;
-    Ok(Json(json!({ "documents": [] })))
+    Query(query): Query<ListQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let documents = doc_store::list_documents(&state.db, &caller, query.status.as_deref())
+        .await
+        .map_err(fail)?;
+    Ok(Json(json!({ "documents": documents })))
+}
+
+async fn detail(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<i64>,
+) -> Result<Json<doc_store::DocumentDetail>, (StatusCode, String)> {
+    doc_store::get_document(&state.db, &caller, id)
+        .await
+        .map(Json)
+        .map_err(fail)
+}
+
+async fn list_types(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+) -> Result<Json<doc_store::TypeList>, (StatusCode, String)> {
+    doc_store::list_types(&state.db, &caller)
+        .await
+        .map(Json)
+        .map_err(fail)
+}
+
+async fn add_type(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    Json(body): Json<NewType>,
+) -> Result<Json<doc_store::TypeList>, (StatusCode, String)> {
+    doc_store::add_type(&state.db, &caller, body)
+        .await
+        .map(Json)
+        .map_err(fail)
+}
+
+async fn list_packs(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let packs = doc_store::list_packs(&state.db, &caller)
+        .await
+        .map_err(fail)?;
+    Ok(Json(json!({ "packs": packs })))
+}
+
+async fn add_pack(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    Json(body): Json<NewPack>,
+) -> Result<Json<doc_store::PackRow>, (StatusCode, String)> {
+    doc_store::add_pack(&state.db, &caller, body)
+        .await
+        .map(Json)
+        .map_err(fail)
+}
+
+async fn upload(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    multipart: Multipart,
+) -> Result<Json<doc_store::DocumentDetail>, (StatusCode, String)> {
+    let input = read_upload(multipart).await?;
+    doc_store::upload(&state.db, &doc_store::documents_dir(), &caller, input)
+        .await
+        .map(Json)
+        .map_err(fail)
+}
+
+async fn revise(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<i64>,
+    multipart: Multipart,
+) -> Result<Json<doc_store::DocumentDetail>, (StatusCode, String)> {
+    let input = read_revise(multipart).await?;
+    doc_store::revise(&state.db, &doc_store::documents_dir(), &caller, id, input)
+        .await
+        .map(Json)
+        .map_err(fail)
+}
+
+async fn withdraw(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<i64>,
+) -> Result<Json<doc_store::DocumentDetail>, (StatusCode, String)> {
+    doc_store::withdraw(&state.db, &caller, id)
+        .await
+        .map(Json)
+        .map_err(fail)
+}
+
+#[derive(Deserialize)]
+struct RejectBody {
+    reason: String,
+}
+
+async fn reject(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<i64>,
+    Json(body): Json<RejectBody>,
+) -> Result<Json<doc_store::DocumentDetail>, (StatusCode, String)> {
+    doc_store::reject(&state.db, &caller, id, &body.reason)
+        .await
+        .map(Json)
+        .map_err(fail)
+}
+
+async fn add_link(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<i64>,
+    Json(body): Json<NewLink>,
+) -> Result<Json<doc_store::DocumentDetail>, (StatusCode, String)> {
+    doc_store::add_link(&state.db, &caller, id, body)
+        .await
+        .map(Json)
+        .map_err(fail)
+}
+
+#[derive(Deserialize)]
+struct ViewQuery {
+    view: Option<i64>,
+}
+
+async fn file_current(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<i64>,
+    Query(query): Query<ViewQuery>,
+) -> Result<axum::response::Response, (StatusCode, String)> {
+    send_file(&state, &caller, id, None, query.view == Some(1)).await
+}
+
+async fn file_version(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    Path((id, version_id)): Path<(i64, i64)>,
+    Query(query): Query<ViewQuery>,
+) -> Result<axum::response::Response, (StatusCode, String)> {
+    send_file(&state, &caller, id, Some(version_id), query.view == Some(1)).await
+}
+
+async fn send_file(
+    state: &AppState,
+    caller: &Caller,
+    id: i64,
+    version_id: Option<i64>,
+    inline: bool,
+) -> Result<axum::response::Response, (StatusCode, String)> {
+    let file = doc_store::read_file(
+        &state.db,
+        &doc_store::documents_dir(),
+        caller,
+        id,
+        version_id,
+    )
+    .await
+    .map_err(fail)?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/pdf".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                doc_store::content_disposition(&file.filename, inline),
+            ),
+            (header::CACHE_CONTROL, "private, no-store".to_string()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+        ],
+        file.bytes,
+    )
+        .into_response())
+}
+
+/// No delete action exists. The row stays.
+async fn no_delete(Extension(_caller): Extension<Caller>) -> (StatusCode, &'static str) {
+    (StatusCode::FORBIDDEN, "forbidden")
 }
 
 async fn not_built(
     Extension(caller): Extension<Caller>,
     req: axum::extract::Request,
 ) -> (StatusCode, &'static str) {
+    if req.method() == axum::http::Method::DELETE {
+        return (StatusCode::FORBIDDEN, "forbidden");
+    }
     if access::require_document_role(&caller).is_err()
         || access::preparer_refused_on_approve(caller.user.role, req.uri().path())
     {
         return (StatusCode::FORBIDDEN, "forbidden");
     }
     (StatusCode::NOT_FOUND, "not found")
+}
+
+async fn read_upload(mut multipart: Multipart) -> Result<UploadInput, (StatusCode, String)> {
+    let mut filename = None;
+    let mut bytes = None;
+    let mut type_id = None;
+    let mut description = None;
+    let mut document_date = None;
+    let mut dividend_pack_id = None;
+    let mut pack_description = None;
+    let mut dividend_amount = None;
+    let mut settlement_method = None;
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|_| (StatusCode::BAD_REQUEST, "upload could not be read".into()))?
+    {
+        let name = field.name().unwrap_or("").to_string();
+        if name == "file" {
+            filename = Some(field.file_name().unwrap_or("document.pdf").to_string());
+            let data = field
+                .bytes()
+                .await
+                .map_err(|_| (StatusCode::BAD_REQUEST, "upload could not be read".into()))?;
+            bytes = Some(data.to_vec());
+        } else {
+            let text = field
+                .text()
+                .await
+                .map_err(|_| (StatusCode::BAD_REQUEST, "upload could not be read".into()))?;
+            match name.as_str() {
+                "type_id" => type_id = text.trim().parse().ok(),
+                "description" => description = Some(text),
+                "document_date" => document_date = Some(text),
+                "dividend_pack_id" => dividend_pack_id = text.trim().parse().ok(),
+                "pack_description" => pack_description = Some(text),
+                "dividend_amount" => dividend_amount = Some(text),
+                "settlement_method" => settlement_method = Some(text),
+                _ => {}
+            }
+        }
+    }
+    Ok(UploadInput {
+        filename: filename.ok_or((StatusCode::BAD_REQUEST, "pdf only".into()))?,
+        bytes: bytes.ok_or((StatusCode::BAD_REQUEST, "pdf only".into()))?,
+        type_id: type_id.ok_or((StatusCode::BAD_REQUEST, "unknown type".into()))?,
+        description: description.unwrap_or_default(),
+        document_date: document_date.unwrap_or_default(),
+        dividend_pack_id,
+        pack_description,
+        dividend_amount,
+        settlement_method,
+    })
+}
+
+async fn read_revise(mut multipart: Multipart) -> Result<ReviseInput, (StatusCode, String)> {
+    let mut filename = None;
+    let mut bytes = None;
+    let mut type_id = None;
+    let mut description = None;
+    let mut document_date = None;
+    let mut dividend_pack_id = None;
+    let mut pack_description = None;
+    let mut dividend_amount = None;
+    let mut settlement_method = None;
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|_| (StatusCode::BAD_REQUEST, "upload could not be read".into()))?
+    {
+        let name = field.name().unwrap_or("").to_string();
+        if name == "file" {
+            filename = Some(field.file_name().unwrap_or("document.pdf").to_string());
+            let data = field
+                .bytes()
+                .await
+                .map_err(|_| (StatusCode::BAD_REQUEST, "upload could not be read".into()))?;
+            bytes = Some(data.to_vec());
+        } else {
+            let text = field
+                .text()
+                .await
+                .map_err(|_| (StatusCode::BAD_REQUEST, "upload could not be read".into()))?;
+            match name.as_str() {
+                "type_id" => type_id = text.trim().parse().ok(),
+                "description" => description = Some(text),
+                "document_date" => document_date = Some(text),
+                "dividend_pack_id" => dividend_pack_id = text.trim().parse().ok(),
+                "pack_description" => pack_description = Some(text),
+                "dividend_amount" => dividend_amount = Some(text),
+                "settlement_method" => settlement_method = Some(text),
+                _ => {}
+            }
+        }
+    }
+    Ok(ReviseInput {
+        filename: filename.ok_or((StatusCode::BAD_REQUEST, "pdf only".into()))?,
+        bytes: bytes.ok_or((StatusCode::BAD_REQUEST, "pdf only".into()))?,
+        type_id,
+        description,
+        document_date,
+        dividend_pack_id,
+        pack_description,
+        dividend_amount,
+        settlement_method,
+    })
+}
+
+fn fail(err: DocError) -> (StatusCode, String) {
+    (err.status, err.message.to_string())
 }
 
 fn internal(err: impl std::fmt::Display) -> (StatusCode, String) {

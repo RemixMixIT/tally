@@ -26,6 +26,7 @@ import {
   Scale,
   Tags,
   Flag,
+  FileText,
   Receipt,
   PieChart,
   Sparkles,
@@ -44,6 +45,16 @@ function RootLayout() {
   const { data: me, isPending } = useQuery({
     queryKey: ["me"],
     queryFn: () => api.get<MeResponse>("/auth/me"),
+  });
+  const waiting = useQuery({
+    queryKey: ["documents-waiting"],
+    queryFn: () =>
+      api.get<{
+        documents_waiting: number;
+        journals_waiting: number;
+        can_open: boolean;
+      }>("/api/documents/waiting-count"),
+    enabled: me?.authenticated === true,
   });
 
   useEffect(() => {
@@ -107,6 +118,14 @@ function RootLayout() {
           <NavItem to="/receipts" icon={<Receipt className="size-[18px]" />}>
             Receipts
           </NavItem>
+          {waiting.data?.can_open && (
+            <NavItem to="/documents" icon={<FileText className="size-[18px]" />}>
+              Documents
+              {waiting.data.documents_waiting > 0
+                ? ` (${waiting.data.documents_waiting})`
+                : ""}
+            </NavItem>
+          )}
           <NavItem to="/claims" icon={<Flag className="size-[18px]" />}>
             Claims
           </NavItem>

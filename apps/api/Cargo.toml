@@ -8,7 +8,7 @@ repository = "https://github.com/mthwjsmith/tally"
 
 [dependencies]
 # Web framework
-axum = { version = "0.8", features = ["macros", "tokio"] }
+axum = { version = "0.8", features = ["macros", "tokio", "multipart"] }
 tokio = { version = "1.40", features = ["full"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["trace", "fs", "set-header", "limit"] }
@@ -48,6 +48,7 @@ tokio-cron-scheduler = "0.13"
 
 # Time
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
 
 # Error handling
 anyhow = "1"
