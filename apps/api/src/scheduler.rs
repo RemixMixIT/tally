@@ -149,6 +149,19 @@ pub async fn start_scheduler(state: Arc<AppState>) -> Result<JobScheduler> {
     })?;
     sched.add(manual_match_job).await?;
 
+    // Nightly hash-chain check. UTC, after the 03:20 volume backup. A break is
+    // recorded on settings and logged; the chain itself is not extended.
+    let state_clone = state.clone();
+    let chain_job = Job::new_async("0 40 3 * * *", move |_uuid, _l| {
+        let state = state_clone.clone();
+        Box::pin(async move {
+            if let Err(e) = crate::audit_chain::check_and_record(&state.db.conn).await {
+                error!("audit chain check failed: {e:#}");
+            }
+        })
+    })?;
+    sched.add(chain_job).await?;
+
     sched.start().await?;
     info!(cron = %cron_expr, "scheduler started");
 

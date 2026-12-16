@@ -158,6 +158,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "user_role",
         sql: include_str!("../migrations/0028_user_role.sql"),
     },
+    Migration {
+        version: 29,
+        name: "document_model",
+        sql: include_str!("../migrations/0029_document_model.sql"),
+    },
 ];
 
 #[cfg(test)]
@@ -179,6 +184,8 @@ const CLAIM_CHOICE_DOWN_SQL: &str = include_str!("../migrations/down/0026_claim_
 const PURPOSE_DOWN_SQL: &str = include_str!("../migrations/down/0027_purpose.sql");
 #[cfg(test)]
 const USER_ROLE_DOWN_SQL: &str = include_str!("../migrations/down/0028_user_role.sql");
+#[cfg(test)]
+const DOCUMENT_MODEL_DOWN_SQL: &str = include_str!("../migrations/down/0029_document_model.sql");
 
 const LEDGER_DDL: &str = "CREATE TABLE IF NOT EXISTS _sqlx_migrations (
     version BIGINT PRIMARY KEY,
@@ -303,7 +310,7 @@ mod tests {
     async fn fresh_db_applies_all_migrations() {
         let conn = mem().await;
         run(&conn).await.unwrap();
-        assert_eq!(applied_versions(&conn).await, (1..=28).collect::<Vec<_>>());
+        assert_eq!(applied_versions(&conn).await, (1..=29).collect::<Vec<_>>());
         // The real migration SQL produced real tables under libsql (dialect smoke check).
         assert!(app_table_count(&conn).await > 0);
         assert!(table_exists(&conn, "pending_receipt").await);
@@ -344,7 +351,7 @@ mod tests {
         let conn = mem().await;
         run(&conn).await.unwrap();
         run(&conn).await.unwrap(); // second run must be a no-op, not an error
-        assert_eq!(applied_versions(&conn).await, (1..=28).collect::<Vec<_>>());
+        assert_eq!(applied_versions(&conn).await, (1..=29).collect::<Vec<_>>());
     }
 
     #[tokio::test]
@@ -354,6 +361,7 @@ mod tests {
         let before = app_table_count(&conn).await;
         // 0027 adds purpose. 0025 adds claim_client and receipt_file. Take those off
         // first, then 0024, 0023, 0022, and 0021, which sit on pending_receipt, before Package B.
+        conn.execute_batch(DOCUMENT_MODEL_DOWN_SQL).await.unwrap();
         conn.execute_batch(USER_ROLE_DOWN_SQL).await.unwrap();
         conn.execute_batch(PURPOSE_DOWN_SQL).await.unwrap();
         conn.execute_batch(CLAIM_CHOICE_DOWN_SQL).await.unwrap();
@@ -378,14 +386,15 @@ mod tests {
         assert!(!table_exists(&conn, "receipt_asset_seen").await);
         assert!(!table_exists(&conn, "claim_pack").await);
         assert!(!table_exists(&conn, "claim_pack_line").await);
-        assert_eq!(app_table_count(&conn).await, before - 7);
+        // 12 document/journal tables from 0029, plus the 7 tables the later downs remove.
+        assert_eq!(app_table_count(&conn).await, before - 19);
         assert_eq!(applied_versions(&conn).await, (1..=19).collect::<Vec<_>>());
         run(&conn).await.unwrap();
         assert!(table_exists(&conn, "director_classification").await);
         assert!(column_exists(&conn, "pending_receipt", "claim_flags").await);
         assert!(table_exists(&conn, "receipt_asset_seen").await);
         assert!(table_exists(&conn, "claim_pack").await);
-        assert_eq!(applied_versions(&conn).await, (1..=28).collect::<Vec<_>>());
+        assert_eq!(applied_versions(&conn).await, (1..=29).collect::<Vec<_>>());
     }
 
     #[tokio::test]
@@ -393,6 +402,7 @@ mod tests {
         let conn = mem().await;
         run(&conn).await.unwrap();
         // 0027, 0025, 0024, 0023 and 0022 also alter pending_receipt; take them off first so version 21 can re-apply alone.
+        conn.execute_batch(DOCUMENT_MODEL_DOWN_SQL).await.unwrap();
         conn.execute_batch(USER_ROLE_DOWN_SQL).await.unwrap();
         conn.execute_batch(PURPOSE_DOWN_SQL).await.unwrap();
         conn.execute_batch(CLAIM_CHOICE_DOWN_SQL).await.unwrap();
@@ -408,13 +418,14 @@ mod tests {
         assert_eq!(applied_versions(&conn).await, (1..=20).collect::<Vec<_>>());
         run(&conn).await.unwrap();
         assert!(column_exists(&conn, "pending_receipt", "claim_flags").await);
-        assert_eq!(applied_versions(&conn).await, (1..=28).collect::<Vec<_>>());
+        assert_eq!(applied_versions(&conn).await, (1..=29).collect::<Vec<_>>());
     }
 
     #[tokio::test]
     async fn package_c_down_removes_seen_set_and_keeps_pending_receipt() {
         let conn = mem().await;
         run(&conn).await.unwrap();
+        conn.execute_batch(DOCUMENT_MODEL_DOWN_SQL).await.unwrap();
         conn.execute_batch(USER_ROLE_DOWN_SQL).await.unwrap();
         conn.execute_batch(PURPOSE_DOWN_SQL).await.unwrap();
         conn.execute_batch(CLAIM_CHOICE_DOWN_SQL).await.unwrap();
@@ -432,7 +443,7 @@ mod tests {
         assert!(table_exists(&conn, "receipt_asset_seen").await);
         assert!(column_exists(&conn, "pending_receipt", "extracted_supplier").await);
         assert!(table_exists(&conn, "claim_pack").await);
-        assert_eq!(applied_versions(&conn).await, (1..=28).collect::<Vec<_>>());
+        assert_eq!(applied_versions(&conn).await, (1..=29).collect::<Vec<_>>());
     }
 
     #[tokio::test]
@@ -443,7 +454,7 @@ mod tests {
         // and a re-running one would build tables. We assert no app table was created.
         let conn = mem().await;
         conn.execute_batch(LEDGER_DDL).await.unwrap();
-        for v in 1..=28i64 {
+        for v in 1..=29i64 {
             conn.execute(
                 "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
                  VALUES (?1, 'x', 1, ?2, 0)",
@@ -464,6 +475,7 @@ mod tests {
     async fn manual_details_down_removes_only_the_new_columns() {
         let conn = mem().await;
         run(&conn).await.unwrap();
+        conn.execute_batch(DOCUMENT_MODEL_DOWN_SQL).await.unwrap();
         conn.execute_batch(USER_ROLE_DOWN_SQL).await.unwrap();
         conn.execute_batch(PURPOSE_DOWN_SQL).await.unwrap();
         conn.execute_batch(CLAIM_CHOICE_DOWN_SQL).await.unwrap();
@@ -477,7 +489,7 @@ mod tests {
         run(&conn).await.unwrap();
         assert!(column_exists(&conn, "pending_receipt", "ocr_text").await);
         assert!(column_exists(&conn, "pending_receipt", "detail_source").await);
-        assert_eq!(applied_versions(&conn).await, (1..=28).collect::<Vec<_>>());
+        assert_eq!(applied_versions(&conn).await, (1..=29).collect::<Vec<_>>());
     }
 
     #[tokio::test]
@@ -545,6 +557,7 @@ mod tests {
         assert_eq!(kind, "standard");
         assert_eq!(status, "final");
 
+        conn.execute_batch(DOCUMENT_MODEL_DOWN_SQL).await.unwrap();
         conn.execute_batch(USER_ROLE_DOWN_SQL).await.unwrap();
         conn.execute_batch(PURPOSE_DOWN_SQL).await.unwrap();
         conn.execute_batch(CLAIM_CHOICE_DOWN_SQL).await.unwrap();
@@ -605,6 +618,7 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(party, "Client-X");
+        conn.execute_batch(DOCUMENT_MODEL_DOWN_SQL).await.unwrap();
         conn.execute_batch(USER_ROLE_DOWN_SQL).await.unwrap();
         conn.execute_batch(PURPOSE_DOWN_SQL).await.unwrap();
         assert!(
@@ -803,6 +817,7 @@ mod tests {
         assert_eq!(receipts_before, receipts_after);
         assert_eq!(txns_before, txns_after);
         assert_eq!(accounts_before, accounts_after);
+        conn.execute_batch(DOCUMENT_MODEL_DOWN_SQL).await.unwrap();
         conn.execute_batch(USER_ROLE_DOWN_SQL).await.unwrap();
         conn.execute_batch(PURPOSE_DOWN_SQL).await.unwrap();
         assert!(!column_exists(&conn, "pending_receipt", "purpose").await);
@@ -898,6 +913,7 @@ mod tests {
             "an unknown role is refused, got {unknown}"
         );
 
+        conn.execute_batch(DOCUMENT_MODEL_DOWN_SQL).await.unwrap();
         conn.execute_batch(USER_ROLE_DOWN_SQL).await.unwrap();
         assert!(!column_exists(&conn, "users", "role").await);
         assert_eq!(applied_versions(&conn).await, (1..=27).collect::<Vec<_>>());
@@ -910,6 +926,6 @@ mod tests {
         run(&conn).await.unwrap();
         assert_eq!(role_of(&conn, "John").await.as_deref(), Some("approver"));
         assert_eq!(role_of(&conn, "finance-ro").await, None);
-        assert_eq!(applied_versions(&conn).await, (1..=28).collect::<Vec<_>>());
+        assert_eq!(applied_versions(&conn).await, (1..=29).collect::<Vec<_>>());
     }
 }

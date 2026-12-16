@@ -277,15 +277,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn waiting_counts_are_zero_until_the_tables_exist_then_count_open_rows() {
+    async fn waiting_counts_are_zero_on_empty_tables_then_count_open_rows() {
         let db = test_db().await;
         assert_eq!(waiting_counts(&db).await.unwrap(), (0, 0));
         db.conn
             .execute_batch(
-                "CREATE TABLE document (id INTEGER PRIMARY KEY, status TEXT);
-                 INSERT INTO document (status) VALUES ('pending'), ('approved');
-                 CREATE TABLE journal (id INTEGER PRIMARY KEY, status TEXT);
-                 INSERT INTO journal (status) VALUES ('proposed'), ('withdrawn');",
+                "INSERT INTO document (created_at, status) VALUES
+                    ('2026-12-16T00:00:00Z', 'pending'),
+                    ('2026-12-16T00:00:00Z', 'approved');
+                 INSERT INTO journal (journal_date, narration, status, source, prepared_at) VALUES
+                    ('2026-12-16', 'Synthetic test record', 'proposed', 'manual', '2026-12-16T00:00:00Z'),
+                    ('2026-12-16', 'Synthetic test record', 'withdrawn', 'manual', '2026-12-16T00:00:00Z');",
             )
             .await
             .unwrap();

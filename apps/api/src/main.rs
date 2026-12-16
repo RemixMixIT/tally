@@ -3,6 +3,7 @@
 
 mod access;
 mod account_types;
+mod audit_chain;
 mod ai;
 mod auth;
 mod auth_backend;
@@ -106,6 +107,9 @@ async fn main() -> Result<()> {
 
     let crypto = Crypto::from_env()?;
     let db = Db::connect(&database_url, crypto).await?;
+    if let Err(err) = audit_chain::check_and_record(&db.conn).await {
+        tracing::error!("audit chain check failed: {err:#}");
+    }
 
     // Session store + axum-login auth layer (replaces the hand-rolled `sessions` table).
     // Backed by the same libsql connection as the rest of the app.
