@@ -6,7 +6,9 @@
 //! authenticate with an OIDC bearer token from the same provider that powers `/mcp`.
 //!
 //! A user with `is_admin = 0` is read-only. That is the Finance login: GET and HEAD of
-//! ordinary data, and nothing else. Existing admin users (`is_admin = 1`) are unchanged.
+//! ordinary data, and nothing else, except document and journal routes when the user
+//! holds `preparer` or `approver`. Those routes then go through the role check.
+//! Existing admin users (`is_admin = 1`) are unchanged.
 //! API tokens were removed; this flag is the least-privilege route the user table has.
 
 use crate::auth::User;
@@ -54,10 +56,24 @@ async fn allow(
     req: Request,
     next: Next,
 ) -> Result<Response, (StatusCode, &'static str)> {
-    if read_only_forbidden(user.is_admin, req.method(), req.uri().path()) {
+    if read_only_refuses(user.is_admin, user.role, req.method(), req.uri().path()) {
         return Err((StatusCode::FORBIDDEN, "read-only"));
     }
     Ok(next.run(req).await)
+}
+
+/// Shared read-only decision, including the document and journal exception.
+///
+/// Admins pass. A non-admin may GET or HEAD ordinary data, may log out, and may
+/// call document and journal routes when `passes_read_only_gate` says so. The role
+/// check still runs on those routes. Every other write stays refused.
+pub(crate) fn read_only_refuses(
+    is_admin: i64,
+    role: Option<crate::auth::Role>,
+    method: &Method,
+    path: &str,
+) -> bool {
+    read_only_forbidden(is_admin, method, path) && !crate::access::passes_read_only_gate(role, path)
 }
 
 /// True when a non-admin user must be refused.
@@ -98,7 +114,11 @@ mod tests {
     #[test]
     fn admin_is_not_restricted() {
         assert!(!read_only_forbidden(1, &Method::POST, "/api/accounts"));
-        assert!(!read_only_forbidden(1, &Method::DELETE, "/api/transactions/1"));
+        assert!(!read_only_forbidden(
+            1,
+            &Method::DELETE,
+            "/api/transactions/1"
+        ));
         assert!(!read_only_forbidden(1, &Method::GET, "/admin"));
         assert!(!read_only_forbidden(1, &Method::GET, "/api/ai/settings"));
         assert!(!read_only_forbidden(1, &Method::PUT, "/api/telegram"));
@@ -112,8 +132,16 @@ mod tests {
         assert!(!read_only_forbidden(0, &Method::POST, "/auth/logout"));
 
         assert!(read_only_forbidden(0, &Method::POST, "/api/accounts"));
-        assert!(read_only_forbidden(0, &Method::PATCH, "/api/transactions/4"));
-        assert!(read_only_forbidden(0, &Method::PUT, "/api/financial-items/1"));
+        assert!(read_only_forbidden(
+            0,
+            &Method::PATCH,
+            "/api/transactions/4"
+        ));
+        assert!(read_only_forbidden(
+            0,
+            &Method::PUT,
+            "/api/financial-items/1"
+        ));
         assert!(read_only_forbidden(0, &Method::DELETE, "/api/bills/2"));
         assert!(read_only_forbidden(0, &Method::POST, "/api/csv/commit"));
         assert!(read_only_forbidden(0, &Method::POST, "/api/vanquis/import"));
@@ -134,5 +162,60 @@ mod tests {
         assert!(read_only_forbidden(0, &Method::GET, "/routine"));
         assert!(read_only_forbidden(0, &Method::GET, "/api/routine/fire"));
         assert!(read_only_forbidden(0, &Method::GET, "/routine/fire"));
+    }
+
+    #[test]
+    fn preparer_passes_read_only_only_on_document_and_journal_writes() {
+        use crate::auth::Role;
+        let preparer = Some(Role::Preparer);
+        let approver = Some(Role::Approver);
+        let none = None;
+        for path in [
+            "/documents",
+            "/documents/",
+            "/api/documents",
+            "/api/documents/12",
+            "/journals",
+            "/api/journals",
+            "/api/journals/3/approve",
+            "/journals/step-up",
+            "/api/documents/step-up",
+        ] {
+            assert!(
+                !read_only_refuses(0, preparer, &Method::POST, path),
+                "preparer post {path}"
+            );
+            assert!(
+                !read_only_refuses(0, approver, &Method::POST, path),
+                "approver post {path}"
+            );
+            assert!(
+                read_only_refuses(0, none, &Method::POST, path),
+                "no role post {path}"
+            );
+        }
+        for (method, path) in [
+            (Method::POST, "/api/accounts"),
+            (Method::POST, "/accounts"),
+            (Method::PUT, "/api/financial-items/1"),
+            (Method::PATCH, "/api/transactions/4"),
+            (Method::DELETE, "/api/bills/2"),
+            (Method::POST, "/api/csv/commit"),
+            (Method::POST, "/auth/2fa/enrol"),
+            (Method::GET, "/admin"),
+        ] {
+            assert!(
+                read_only_refuses(0, preparer, &method, path),
+                "preparer still refused {path}"
+            );
+        }
+        assert!(!read_only_refuses(0, none, &Method::POST, "/auth/logout"));
+        assert!(!read_only_refuses(
+            0,
+            preparer,
+            &Method::GET,
+            "/api/accounts"
+        ));
+        assert!(!read_only_refuses(1, none, &Method::POST, "/api/accounts"));
     }
 }

@@ -74,6 +74,49 @@ pub fn gate(named_user: bool, role: Option<Role>, method: &Method, path: &str) -
     matches!(role, Some(Role::Approver | Role::Preparer))
 }
 
+/// Whether `role` may pass the shared read-only gate (`is_admin = 0`) on `path`.
+///
+/// The read-only gate runs before this module's role check and refuses every write
+/// from a non-admin. Document and journal routes are the exception: `preparer` and
+/// `approver` pass that gate, and the role check then decides the action. Every
+/// other route stays admin-only for writes. A named user with no role does not pass.
+pub fn passes_read_only_gate(role: Option<Role>, path: &str) -> bool {
+    if !matches!(role, Some(Role::Approver | Role::Preparer)) {
+        return false;
+    }
+    is_document_or_journal_path(path)
+}
+
+/// `preparer` never approves. Approve and void-approve paths stay refused for that
+/// role after the read-only gate. Requesting a void is a different path and is not
+/// matched here. `approver` is not refused by this check.
+pub fn preparer_refused_on_approve(role: Option<Role>, path: &str) -> bool {
+    role == Some(Role::Preparer) && is_approve_path(path)
+}
+
+fn normalized_path(path: &str) -> &str {
+    let path = path.split('?').next().unwrap_or(path);
+    let path = path.trim_end_matches('/');
+    if path.is_empty() {
+        "/"
+    } else {
+        path
+    }
+}
+
+fn is_document_or_journal_path(path: &str) -> bool {
+    const PREFIXES: &[&str] = &["/api/documents", "/documents", "/api/journals", "/journals"];
+    let path = normalized_path(path);
+    PREFIXES
+        .iter()
+        .any(|prefix| path == *prefix || path.starts_with(&format!("{prefix}/")))
+}
+
+fn is_approve_path(path: &str) -> bool {
+    let path = normalized_path(path);
+    path.ends_with("/approve") || path.ends_with("/void-approve")
+}
+
 pub fn require_document_role(caller: &Caller) -> Result<(), (StatusCode, &'static str)> {
     if matches!(caller.user.role, Some(Role::Approver | Role::Preparer)) {
         Ok(())
@@ -253,6 +296,71 @@ mod tests {
                 gate(true, Some(Role::Preparer), &post, path),
                 "preparer {path}"
             );
+        }
+    }
+
+    #[test]
+    fn read_only_gate_lets_preparer_and_approver_onto_document_and_journal_routes_only() {
+        let preparer = Some(Role::Preparer);
+        let approver = Some(Role::Approver);
+        let none = None;
+        for path in [
+            "/documents",
+            "/documents/",
+            "/documents/12",
+            "/api/documents",
+            "/api/documents/12?x=1",
+            "/journals",
+            "/api/journals",
+            "/api/journals/3/approve",
+            "/journals/4/void-approve",
+            "/api/documents/step-up",
+        ] {
+            assert!(passes_read_only_gate(preparer, path), "preparer {path}");
+            assert!(passes_read_only_gate(approver, path), "approver {path}");
+            assert!(!passes_read_only_gate(none, path), "no role {path}");
+        }
+        for path in [
+            "/api/accounts",
+            "/accounts",
+            "/admin",
+            "/documentation",
+            "/api/documents-other",
+            "/api/journal",
+            "/api/journals-extra",
+            "/auth/logout",
+            "/api/csv/commit",
+        ] {
+            assert!(!passes_read_only_gate(preparer, path), "preparer {path}");
+            assert!(!passes_read_only_gate(approver, path), "approver {path}");
+        }
+    }
+
+    #[test]
+    fn preparer_is_refused_on_approve_paths_and_approver_is_not() {
+        let preparer = Some(Role::Preparer);
+        let approver = Some(Role::Approver);
+        for path in [
+            "/api/journals/3/approve",
+            "/journals/3/approve/",
+            "/api/documents/9/approve",
+            "/3/approve",
+            "/api/documents/9/void-approve",
+            "/journals/2/void-approve",
+        ] {
+            assert!(preparer_refused_on_approve(preparer, path), "{path}");
+            assert!(!preparer_refused_on_approve(approver, path), "{path}");
+            assert!(!preparer_refused_on_approve(None, path), "{path}");
+        }
+        for path in [
+            "/api/documents",
+            "/api/journals",
+            "/api/documents/9/void",
+            "/api/journals/2/withdraw",
+            "/api/documents/step-up",
+            "/api/journals/step-up",
+        ] {
+            assert!(!preparer_refused_on_approve(preparer, path), "{path}");
         }
     }
 

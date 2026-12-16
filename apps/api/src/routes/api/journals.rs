@@ -27,8 +27,13 @@ async fn collection(
     Ok(Json(json!({ "journals": [] })))
 }
 
-async fn not_built(Extension(caller): Extension<Caller>) -> (StatusCode, &'static str) {
-    if access::require_document_role(&caller).is_err() {
+async fn not_built(
+    Extension(caller): Extension<Caller>,
+    req: axum::extract::Request,
+) -> (StatusCode, &'static str) {
+    if access::require_document_role(&caller).is_err()
+        || access::preparer_refused_on_approve(caller.user.role, req.uri().path())
+    {
         return (StatusCode::FORBIDDEN, "forbidden");
     }
     (StatusCode::NOT_FOUND, "not found")
