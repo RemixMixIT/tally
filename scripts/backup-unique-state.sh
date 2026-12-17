@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Nightly Tally unique-state dump → RemixMix OneDrive (rclone remote remixmix:).
-# Design: CBC Design pack. Do not print .env contents.
+# Design: CBC Design pack. Do not copy or print .env or rclone.conf.
 # Data tarball: tally-data-YYYYMMDD.tar.gz (Europe/London).
 # Prune keeps 30 daily and 12 monthly dated tarballs. The fixed name is never deleted.
 set -euo pipefail
@@ -184,11 +184,8 @@ docker run --rm \
   alpine:3.20 \
   tar czf "/out/${DATA_NAME}" -C /data .
 
-cp -a "$COMPOSE_DIR/.env" "$STAGING/env"
+# .env and rclone.conf stay out of this copy (BP-5e). Keep the compose file.
 cp -a "$COMPOSE_DIR/docker-compose.yml" "$STAGING/docker-compose.yml"
-if [[ -f "$HOME/.config/rclone/rclone.conf" ]]; then
-  cp -a "$HOME/.config/rclone/rclone.conf" "$STAGING/rclone.conf"
-fi
 
 if [[ "$WAS_RUNNING" == "1" ]]; then
   docker start "$LIVE_CONTAINER"
