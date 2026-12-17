@@ -61,6 +61,25 @@ pub fn chain_hash(canonical: &str) -> String {
 }
 
 pub async fn append_approval(conn: &Connection, event: NewApproval) -> Result<i64> {
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .await
+        .context("begin approval insert")?;
+    match write_approval(conn, event).await {
+        Ok(id) => {
+            conn.execute_batch("COMMIT")
+                .await
+                .context("commit chain row")?;
+            Ok(id)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK").await;
+            Err(err)
+        }
+    }
+}
+
+/// Insert one approval row on the caller's transaction. Does not begin or commit.
+pub async fn write_approval(conn: &Connection, event: NewApproval) -> Result<i64> {
     let (prev, seq) = next_link(conn, "approval_event").await?;
     let seq_s = seq.to_string();
     let document_id = opt_num(event.document_id);
@@ -85,38 +104,44 @@ pub async fn append_approval(conn: &Connection, event: NewApproval) -> Result<i6
         &prev,
     );
     let row_hash = chain_hash(&canonical);
-    conn.execute_batch("BEGIN IMMEDIATE")
+    conn.execute(
+        "INSERT INTO approval_event (
+            seq, event_type, document_id, version_id, journal_id,
+            original_sha256, signed_sha256, stamped_body_sha256, void_copy_sha256,
+            approver_user_id, approver_name, auth_method, reason, approved_at_utc,
+            prev_hash, row_hash
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+        params![
+            seq,
+            event.event_type,
+            event.document_id,
+            event.version_id,
+            event.journal_id,
+            event.original_sha256,
+            event.signed_sha256,
+            event.stamped_body_sha256,
+            event.void_copy_sha256,
+            event.approver_user_id,
+            event.approver_name,
+            event.auth_method,
+            event.reason,
+            event.approved_at_utc,
+            prev,
+            row_hash,
+        ],
+    )
+    .await
+    .context("insert chain row")?;
+    let mut rows = conn
+        .query("SELECT last_insert_rowid()", ())
         .await
-        .context("begin approval insert")?;
-    let inserted = conn
-        .execute(
-            "INSERT INTO approval_event (
-                seq, event_type, document_id, version_id, journal_id,
-                original_sha256, signed_sha256, stamped_body_sha256, void_copy_sha256,
-                approver_user_id, approver_name, auth_method, reason, approved_at_utc,
-                prev_hash, row_hash
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-            params![
-                seq,
-                event.event_type,
-                event.document_id,
-                event.version_id,
-                event.journal_id,
-                event.original_sha256,
-                event.signed_sha256,
-                event.stamped_body_sha256,
-                event.void_copy_sha256,
-                event.approver_user_id,
-                event.approver_name,
-                event.auth_method,
-                event.reason,
-                event.approved_at_utc,
-                prev,
-                row_hash,
-            ],
-        )
-        .await;
-    finish_insert(conn, inserted).await
+        .context("read inserted chain id")?;
+    let id: i64 = rows
+        .next()
+        .await?
+        .context("insert produced no id")?
+        .get(0)?;
+    Ok(id)
 }
 
 pub async fn append_audit(conn: &Connection, event: NewAudit) -> Result<i64> {
@@ -322,29 +347,6 @@ async fn next_link(conn: &Connection, table: &str) -> Result<(String, i64)> {
         }
         None => Ok((GENESIS.to_string(), 1)),
     }
-}
-
-async fn finish_insert(
-    conn: &Connection,
-    inserted: std::result::Result<u64, libsql::Error>,
-) -> Result<i64> {
-    if let Err(err) = inserted {
-        let _ = conn.execute_batch("ROLLBACK").await;
-        return Err(err).context("insert chain row");
-    }
-    let mut rows = conn
-        .query("SELECT last_insert_rowid()", ())
-        .await
-        .context("read inserted chain id")?;
-    let id: i64 = rows
-        .next()
-        .await?
-        .context("insert produced no id")?
-        .get(0)?;
-    conn.execute_batch("COMMIT")
-        .await
-        .context("commit chain row")?;
-    Ok(id)
 }
 
 async fn approval_chain_ok(conn: &Connection) -> Result<bool> {

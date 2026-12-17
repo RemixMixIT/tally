@@ -267,10 +267,16 @@ function Dashboard() {
             </div>
           </div>
           {waiting.data.can_open && (
-            <Link to="/documents" className="btn-ghost text-sm">
-              Open documents
-              <ArrowRight className="size-4" />
-            </Link>
+            <div className="flex flex-wrap gap-3">
+              <Link to="/documents" className="btn-ghost text-sm">
+                Open documents
+                <ArrowRight className="size-4" />
+              </Link>
+              <Link to="/journals" className="btn-ghost text-sm">
+                Open journals
+                <ArrowRight className="size-4" />
+              </Link>
+            </div>
           )}
         </section>
       )}

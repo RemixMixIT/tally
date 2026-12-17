@@ -23,6 +23,7 @@ mod finance_store;
 mod eml;
 mod importer;
 mod intake_consumer;
+mod journals;
 mod learn;
 mod mail_safe;
 mod outlook_adapter;

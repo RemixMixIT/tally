@@ -27,6 +27,8 @@ import {
   Tags,
   Flag,
   FileText,
+  BookOpen,
+  Banknote,
   Receipt,
   PieChart,
   Sparkles,
@@ -124,6 +126,19 @@ function RootLayout() {
               {waiting.data.documents_waiting > 0
                 ? ` (${waiting.data.documents_waiting})`
                 : ""}
+            </NavItem>
+          )}
+          {waiting.data?.can_open && (
+            <NavItem to="/journals" icon={<BookOpen className="size-[18px]" />}>
+              Journals
+              {waiting.data.journals_waiting > 0
+                ? ` (${waiting.data.journals_waiting})`
+                : ""}
+            </NavItem>
+          )}
+          {waiting.data?.can_open && (
+            <NavItem to="/director-loan" icon={<Banknote className="size-[18px]" />}>
+              Director Loan
             </NavItem>
           )}
           <NavItem to="/claims" icon={<Flag className="size-[18px]" />}>
