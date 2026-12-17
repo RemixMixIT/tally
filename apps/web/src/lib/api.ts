@@ -16,11 +16,19 @@ async function request<T>(
     credentials: "same-origin",
   });
   if (res.status === 401) {
-    // Redirect to login if we're not already there.
-    if (!window.location.pathname.startsWith("/login")) {
+    // Enrol and confirm must stay on Settings and show their own error.
+    // Every other 401 still sends the browser to the login page.
+    const stay =
+      path === "/auth/2fa/enrol" || path === "/auth/2fa/confirm";
+    if (!stay && !window.location.pathname.startsWith("/login")) {
       window.location.href = "/login";
     }
-    throw { status: 401, message: "unauthenticated" } satisfies ApiError;
+    let message = "unauthenticated";
+    if (stay) {
+      const txt = await res.text();
+      if (txt) message = txt;
+    }
+    throw { status: 401, message } satisfies ApiError;
   }
   if (!res.ok) {
     const txt = await res.text();

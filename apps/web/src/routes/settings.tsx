@@ -15,7 +15,7 @@ import {
   Trash2,
   RefreshCw,
 } from "lucide-react";
-import { api } from "@/lib/api";
+import { api, type ApiError } from "@/lib/api";
 import type { MeResponse, Category, Rule } from "@/types/api";
 
 export const Route = createFileRoute("/settings")({ component: SettingsPage });
@@ -552,6 +552,23 @@ function McpConnectSection() {
   );
 }
 
+function failureStatus(error: unknown): string {
+  if (error && typeof error === "object" && "status" in error) {
+    const status = (error as ApiError).status;
+    if (typeof status === "number" && status > 0) return String(status);
+  }
+  return "error";
+}
+
+function isWrongCode(error: unknown): boolean {
+  if (error && typeof error === "object" && "message" in error) {
+    return String((error as ApiError).message ?? "")
+      .toLowerCase()
+      .includes("code didn't match");
+  }
+  return false;
+}
+
 function TwoFactorSection({ enrolled }: { enrolled: boolean }) {
   const qc = useQueryClient();
   const [enrol, setEnrol] = useState<{ qr_png_base64: string; secret_b64: string } | null>(null);
@@ -636,6 +653,11 @@ function TwoFactorSection({ enrolled }: { enrolled: boolean }) {
           >
             {startEnrol.isPending ? "Generating QR…" : "Enrol 2FA"}
           </button>
+          {startEnrol.isError && (
+            <p className="text-sm text-danger">
+              Could not start 2FA set-up: {failureStatus(startEnrol.error)}
+            </p>
+          )}
         </>
       ) : (
         <form onSubmit={submitCode} className="space-y-3">
@@ -657,11 +679,16 @@ function TwoFactorSection({ enrolled }: { enrolled: boolean }) {
             value={code}
             onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))}
           />
-          {confirm.isError && (
-            <p className="text-sm text-danger">
-              Code didn't match. Enter the latest 6-digit code from your authenticator and try again.
-            </p>
-          )}
+          {confirm.isError &&
+            (isWrongCode(confirm.error) ? (
+              <p className="text-sm text-danger">
+                Code didn't match. Enter the latest 6-digit code from your authenticator and try again.
+              </p>
+            ) : (
+              <p className="text-sm text-danger">
+                Could not confirm 2FA: {failureStatus(confirm.error)}
+              </p>
+            ))}
           <button
             type="submit"
             className="btn-primary"
