@@ -280,6 +280,8 @@ pub struct ApprovalView {
     pub original_sha256: String,
     pub stamped_body_sha256: String,
     pub signed_sha256: String,
+    /// SHA-256 of the VOID copy, from the add-only approval row. Empty until a void is approved.
+    pub void_copy_sha256: Option<String>,
     pub approver_name: String,
     pub approver_user_id: i64,
     pub auth_method: String,
@@ -2805,17 +2807,36 @@ async fn load_approval(db: &Db, id: i64) -> Result<Option<ApprovalView>, DocErro
     ) else {
         return Ok(None);
     };
+    let void_copy_sha256 = latest_void_copy_sha256(db, id).await?;
     Ok(Some(ApprovalView {
         version_id,
         original_sha256,
         stamped_body_sha256,
         signed_sha256,
+        void_copy_sha256,
         approver_name: row.get(4).map_err(map_sql)?,
         approver_user_id: row.get(5).map_err(map_sql)?,
         auth_method: row.get(6).map_err(map_sql)?,
         approved_at_london: london_display(&approved_at_utc),
         approved_at_utc,
     }))
+}
+
+async fn latest_void_copy_sha256(db: &Db, id: i64) -> Result<Option<String>, DocError> {
+    let mut rows = db
+        .conn
+        .query(
+            "SELECT void_copy_sha256 FROM approval_event \
+             WHERE document_id = ?1 AND event_type = 'void' AND void_copy_sha256 IS NOT NULL \
+             ORDER BY seq DESC LIMIT 1",
+            params![id],
+        )
+        .await
+        .map_err(map_sql)?;
+    let Some(row) = rows.next().await.map_err(map_sql)? else {
+        return Ok(None);
+    };
+    row.get(0).map_err(map_sql)
 }
 
 async fn find_hit(db: &Db, sha: &str) -> Result<Option<VerifyHit>, DocError> {
@@ -4084,6 +4105,7 @@ trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n0\n%%EOF\n";
         assert_eq!(sha256sum(&original_path), version.sha256);
         assert_eq!(sha256sum(&signed_path), approval.signed_sha256);
         assert_eq!(approval.original_sha256, version.sha256);
+        assert!(approval.void_copy_sha256.is_none());
         let signed_bytes = std::fs::read(&signed_path).unwrap();
         assert!(!signed_bytes
             .windows(code.len())
@@ -4568,6 +4590,37 @@ trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n0\n%%EOF\n";
             rows.next().await.unwrap().unwrap().get(0).unwrap()
         };
         assert_ne!(void_sha, signed_before);
+        assert_eq!(
+            voided.approval.as_ref().unwrap().void_copy_sha256.as_deref(),
+            Some(void_sha.as_str())
+        );
+        let recorded_void: String = {
+            let mut rows = db
+                .conn
+                .query(
+                    "SELECT void_copy_sha256 FROM approval_event \
+                     WHERE document_id = ?1 AND event_type = 'void'",
+                    params![doc.id],
+                )
+                .await
+                .unwrap();
+            rows.next().await.unwrap().unwrap().get(0).unwrap()
+        };
+        assert_eq!(recorded_void, void_sha);
+        let as_void = verify_bytes(
+            &db,
+            &preparer,
+            &std::fs::read(dir.join(format!("{void_sha}.pdf"))).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(as_void.matched);
+        assert_eq!(as_void.kind.as_deref(), Some("void"));
+        assert_eq!(
+            as_void.display_id.as_deref(),
+            Some(voided.display_id.as_str())
+        );
+        assert!(as_void.voided);
         let void_pages = crate::pdf_sign::page_texts(
             &std::fs::read(dir.join(format!("{void_sha}.pdf"))).unwrap(),
         )

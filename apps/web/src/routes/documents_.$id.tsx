@@ -47,6 +47,7 @@ interface Detail {
     original_sha256: string;
     stamped_body_sha256: string;
     signed_sha256: string;
+    void_copy_sha256: string | null;
     approver_name: string;
     approver_user_id: number;
     auth_method: string;
@@ -321,6 +322,9 @@ function DocumentDetailPage() {
           <p className="text-xs mono break-all">Original {doc.approval.original_sha256}</p>
           <p className="text-xs mono break-all">Stamped pages {doc.approval.stamped_body_sha256}</p>
           <p className="text-xs mono break-all">Signed file {doc.approval.signed_sha256}</p>
+          {doc.approval.void_copy_sha256 && (
+            <p className="text-xs mono break-all">VOID copy {doc.approval.void_copy_sha256}</p>
+          )}
         </section>
       )}
 
