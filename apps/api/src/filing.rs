@@ -222,15 +222,27 @@ pub fn flag_for(state: Option<&str>) -> Option<String> {
 }
 
 pub async fn view(conn: &libsql::Connection, document_id: i64, status: &str) -> Result<FilingView, DocError> {
-    let state = latest_state(conn, document_id).await?;
+    let latest = latest_job(conn, document_id).await?;
+    let state = latest.as_ref().map(|job| job.state.clone());
+    let kind = latest.as_ref().map(|job| job.kind.clone());
     let active = matches!(state.as_deref(), Some("queued" | "running"));
-    let approved = status == "approved";
+    let failed = state.as_deref() == Some("failed");
+    let checked = matches!(state.as_deref(), Some("filed" | "failed"));
+    let retry = !active
+        && failed
+        && match (status, kind.as_deref()) {
+            ("approved", Some("approval" | "recheck")) => true,
+            ("voided", Some("void")) => true,
+            ("signed_outside", Some("recheck")) => true,
+            _ => false,
+        };
+    let recheck = !active
+        && checked
+        && matches!(status, "approved" | "signed_outside");
     Ok(FilingView {
         flag: flag_for(state.as_deref()),
-        retry: approved && !active && state.as_deref() == Some("failed"),
-        recheck: approved
-            && !active
-            && matches!(state.as_deref(), Some("filed" | "failed")),
+        retry,
+        recheck,
         status: state,
     })
 }
@@ -263,13 +275,100 @@ pub async fn insert_approval_job(
     insert_job(conn, document_id, "approval", &source.folder, &source.files, at).await
 }
 
+/// Queue the VOID copy only. The signed original is not in the file list.
+pub async fn insert_void_job(
+    conn: &libsql::Connection,
+    document_id: i64,
+    at: &str,
+) -> Result<i64, DocError> {
+    let named_at = approval_time(conn, document_id).await?.unwrap_or_else(|| at.to_string());
+    let source = load_plan(conn, document_id, &named_at).await?;
+    let void_sha = file_sha(conn, document_id, "void").await?;
+    let name = void_name_from(&source)?;
+    let files = vec![PlannedFile {
+        role: "void".into(),
+        name,
+        sha256: void_sha,
+    }];
+    insert_job(conn, document_id, "void", &source.folder, &files, at).await
+}
+
+/// Recheck the signed file already in OneDrive. Nothing is copied.
+pub async fn insert_recheck_job(
+    conn: &libsql::Connection,
+    document_id: i64,
+    at: &str,
+) -> Result<i64, DocError> {
+    let source = load_plan(conn, document_id, at).await?;
+    let files: Vec<PlannedFile> = source
+        .files
+        .into_iter()
+        .filter(|item| item.role == "signed")
+        .collect();
+    if files.is_empty() {
+        return Err(DocError::internal());
+    }
+    insert_job(conn, document_id, "recheck", &source.folder, &files, at).await
+}
+
+async fn approval_time(conn: &libsql::Connection, document_id: i64) -> Result<Option<String>, DocError> {
+    let mut rows = conn
+        .query(
+            "SELECT approved_at_utc FROM approval_event \
+             WHERE document_id = ?1 AND event_type = 'approve' \
+             ORDER BY seq DESC LIMIT 1",
+            params![document_id],
+        )
+        .await
+        .map_err(|_| DocError::internal())?;
+    let Some(row) = rows.next().await.map_err(|_| DocError::internal())? else {
+        return Ok(None);
+    };
+    Ok(Some(row.get(0).map_err(|_| DocError::internal())?))
+}
+
+fn void_name_from(source: &Plan) -> Result<String, DocError> {
+    let signed = source
+        .files
+        .iter()
+        .find(|item| item.role == "signed")
+        .ok_or_else(DocError::internal)?;
+    let name = signed
+        .name
+        .strip_suffix(" SIGNED.pdf")
+        .map(|stem| format!("{stem} VOID.pdf"))
+        .ok_or_else(DocError::internal)?;
+    Ok(name)
+}
+
+async fn file_sha(conn: &libsql::Connection, document_id: i64, kind: &str) -> Result<String, DocError> {
+    let mut rows = conn
+        .query(
+            "SELECT sha256 FROM signed_file \
+             WHERE document_id = ?1 AND kind = ?2 ORDER BY id DESC LIMIT 1",
+            params![document_id, kind],
+        )
+        .await
+        .map_err(|_| DocError::internal())?;
+    let Some(row) = rows.next().await.map_err(|_| DocError::internal())? else {
+        return Err(DocError::internal());
+    };
+    row.get(0).map_err(|_| DocError::internal())
+}
+
 pub async fn retry(
     db: &Db,
     files_dir: &Path,
     caller: &Caller,
     document_id: i64,
 ) -> Result<(), DocError> {
-    queue_follow_up(db, files_dir, caller, document_id, "approval").await
+    let latest = latest_job(&db.conn, document_id).await?;
+    let kind = match latest.as_ref().map(|job| job.kind.as_str()) {
+        Some("void") => "void",
+        Some("recheck") => "recheck",
+        _ => "approval",
+    };
+    queue_follow_up(db, files_dir, caller, document_id, kind).await
 }
 
 pub async fn recheck(
@@ -317,21 +416,28 @@ async fn queue_follow_up(
     document_id: i64,
     kind: &str,
 ) -> Result<(), DocError> {
-    if kind != "approval" && kind != "recheck" {
+    if kind != "approval" && kind != "recheck" && kind != "void" {
         return Err(DocError::bad("unknown filing kind"));
     }
     let status = document_status(&db.conn, document_id).await?;
-    if status != "approved" {
-        return Err(DocError::conflict("that document is not approved"));
-    }
     let latest = latest_job(&db.conn, document_id).await?;
     let Some(latest) = latest else {
         return Err(DocError::conflict("nothing to file"));
     };
+    let allowed = match (status.as_str(), kind, latest.kind.as_str()) {
+        ("approved", "approval", "approval") => true,
+        ("approved", "recheck", _) => true,
+        ("signed_outside", "recheck", "recheck") => true,
+        ("voided", "void", "void") => true,
+        _ => false,
+    };
+    if !allowed {
+        return Err(DocError::conflict("that document is not approved"));
+    }
     if latest.state == "queued" || latest.state == "running" {
         return Err(DocError::conflict("filing is already queued"));
     }
-    if kind == "approval" && latest.state != "failed" {
+    if kind != "recheck" && latest.state != "failed" {
         return Err(DocError::conflict("filing has not failed"));
     }
     if kind == "recheck" && latest.state != "filed" && latest.state != "failed" {
@@ -736,6 +842,7 @@ async fn latest_state(conn: &libsql::Connection, document_id: i64) -> Result<Opt
 
 struct JobRow {
     state: String,
+    kind: String,
     target_folder: String,
     files: Vec<PlannedFile>,
 }
@@ -743,7 +850,7 @@ struct JobRow {
 async fn latest_job(conn: &libsql::Connection, document_id: i64) -> Result<Option<JobRow>, DocError> {
     let mut rows = conn
         .query(
-            "SELECT state, target_folder, files FROM filing_job \
+            "SELECT state, kind, target_folder, files FROM filing_job \
              WHERE document_id = ?1 ORDER BY id DESC LIMIT 1",
             params![document_id],
         )
@@ -752,11 +859,12 @@ async fn latest_job(conn: &libsql::Connection, document_id: i64) -> Result<Optio
     let Some(row) = rows.next().await.map_err(|_| DocError::internal())? else {
         return Ok(None);
     };
-    let files: String = row.get(2).map_err(|_| DocError::internal())?;
+    let files: String = row.get(3).map_err(|_| DocError::internal())?;
     let files: Vec<PlannedFile> = serde_json::from_str(&files).map_err(|_| DocError::internal())?;
     Ok(Some(JobRow {
         state: row.get(0).map_err(|_| DocError::internal())?,
-        target_folder: row.get(1).map_err(|_| DocError::internal())?,
+        kind: row.get(1).map_err(|_| DocError::internal())?,
+        target_folder: row.get(2).map_err(|_| DocError::internal())?,
         files,
     }))
 }
@@ -1144,6 +1252,7 @@ mod tests {
             pack_description: None,
             dividend_amount: None,
             settlement_method: None,
+            replaces_document_id: None,
         }
     }
 

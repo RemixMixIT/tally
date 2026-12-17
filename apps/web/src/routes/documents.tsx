@@ -67,6 +67,7 @@ function DocumentsPage() {
   const [amount, setAmount] = useState("");
   const [settlement, setSettlement] = useState(SETTLEMENTS[0]);
   const [file, setFile] = useState<File | null>(null);
+  const [replaces, setReplaces] = useState("");
   const [error, setError] = useState("");
 
   const chosen = types.data?.types.find((t) => String(t.id) === typeId);
@@ -85,6 +86,7 @@ function DocumentsPage() {
         body.set("dividend_amount", amount);
         body.set("settlement_method", settlement);
       }
+      if (replaces) body.set("replaces_document_id", replaces);
       return api.postForm("/api/documents", body);
     },
     onSuccess: () => {
@@ -187,6 +189,18 @@ function DocumentsPage() {
             onChange={(event) => setPackDescription(event.target.value)}
           />
         </label>
+        <label className="text-sm text-mid md:col-span-2">
+          Replaces
+          <select className="input mt-1" value={replaces} onChange={(event) => setReplaces(event.target.value)}>
+            <option value="">Nothing</option>
+            {(documents.data?.documents ?? []).map((doc) => (
+              <option key={doc.id} value={doc.id}>
+                {doc.display_id}
+                {doc.description ? ` — ${doc.description}` : ""}
+              </option>
+            ))}
+          </select>
+        </label>
         {chosen?.proposes_journal && (
           <>
             <label className="text-sm text-mid">
@@ -222,6 +236,17 @@ function DocumentsPage() {
           {error && <p className="text-sm text-danger">{error}</p>}
         </div>
       </form>
+
+      {documents.data?.can_approve && (
+        <RegisterSigned
+          types={types.data?.types ?? []}
+          packs={packs.data?.packs ?? []}
+          onDone={() => {
+            qc.invalidateQueries({ queryKey: ["documents"] });
+            qc.invalidateQueries({ queryKey: ["document-packs"] });
+          }}
+        />
+      )}
 
       {documents.data?.can_approve && (
         <PackApprovals
@@ -263,7 +288,7 @@ function DocumentsPage() {
                   {doc.uploaded_at_london ? ` · ${doc.uploaded_at_london}` : ""}
                 </td>
                 <td className="p-3">
-                  {doc.status.replaceAll("_", " ")}
+                  {statusLabel(doc.status)}
                   {doc.filing_flag && (
                     <span className="block text-danger">{doc.filing_flag}</span>
                   )}
@@ -282,6 +307,148 @@ function DocumentsPage() {
       </div>
     </div>
   );
+}
+
+function RegisterSigned({
+  types,
+  packs,
+  onDone,
+}: {
+  types: TypeRow[];
+  packs: PackRow[];
+  onDone: () => void;
+}) {
+  const [typeId, setTypeId] = useState("");
+  const [description, setDescription] = useState("");
+  const [documentDate, setDocumentDate] = useState("");
+  const [packId, setPackId] = useState("");
+  const [amount, setAmount] = useState("");
+  const [settlement, setSettlement] = useState(SETTLEMENTS[0]);
+  const [file, setFile] = useState<File | null>(null);
+  const [code, setCode] = useState("");
+  const [error, setError] = useState("");
+  const chosen = types.find((type) => String(type.id) === typeId);
+  const register = useMutation({
+    mutationFn: () => {
+      const body = new FormData();
+      if (!file) throw { status: 400, message: "pdf only" } satisfies ApiError;
+      body.set("file", file);
+      body.set("type_id", typeId);
+      body.set("description", description);
+      body.set("document_date", documentDate);
+      body.set("code", code);
+      if (packId) body.set("dividend_pack_id", packId);
+      if (chosen?.proposes_journal) {
+        body.set("dividend_amount", amount);
+        body.set("settlement_method", settlement);
+      }
+      return api.postForm("/api/documents/import", body);
+    },
+    onSuccess: () => {
+      setError("");
+      setCode("");
+      setFile(null);
+      onDone();
+    },
+    onError: (err: ApiError) => setError(err.message || "could not register"),
+  });
+  return (
+    <form
+      className="card p-6 grid gap-4 md:grid-cols-2"
+      onSubmit={(event) => {
+        event.preventDefault();
+        setError("");
+        register.mutate();
+      }}
+    >
+      <div className="md:col-span-2">
+        <h2 className="text-xl">Register an already-signed document</h2>
+        <p className="text-sm text-mid mt-1">
+          Stores the combined SIGNED PDF as signed outside Tally. No stamp is added, and it is not filed again.
+        </p>
+      </div>
+      <label className="text-sm text-mid">
+        File
+        <input
+          className="input mt-1"
+          type="file"
+          accept="application/pdf,.pdf"
+          onChange={(event) => setFile(event.target.files?.[0] ?? null)}
+          required
+        />
+      </label>
+      <label className="text-sm text-mid">
+        Type
+        <select className="input mt-1" value={typeId} onChange={(event) => setTypeId(event.target.value)} required>
+          <option value="">Choose a type</option>
+          {types.map((type) => (
+            <option key={type.id} value={type.id}>
+              {type.name}
+            </option>
+          ))}
+        </select>
+      </label>
+      <label className="text-sm text-mid">
+        Description
+        <input className="input mt-1" value={description} onChange={(event) => setDescription(event.target.value)} required />
+      </label>
+      <label className="text-sm text-mid">
+        Document date
+        <input className="input mt-1" type="date" value={documentDate} onChange={(event) => setDocumentDate(event.target.value)} required />
+      </label>
+      <label className="text-sm text-mid">
+        Dividend pack
+        <select className="input mt-1" value={packId} onChange={(event) => setPackId(event.target.value)}>
+          <option value="">None</option>
+          {packs.map((pack) => (
+            <option key={pack.id} value={pack.id}>
+              {pack.label}
+            </option>
+          ))}
+        </select>
+      </label>
+      {chosen?.proposes_journal && (
+        <>
+          <label className="text-sm text-mid">
+            Amount (£)
+            <input className="input mt-1" inputMode="decimal" value={amount} onChange={(event) => setAmount(event.target.value)} required />
+          </label>
+          <label className="text-sm text-mid">
+            Settlement
+            <select className="input mt-1" value={settlement} onChange={(event) => setSettlement(event.target.value)}>
+              {SETTLEMENTS.map((item) => (
+                <option key={item} value={item}>
+                  {item}
+                </option>
+              ))}
+            </select>
+          </label>
+        </>
+      )}
+      <label className="text-sm text-mid">
+        One-time code
+        <input
+          className="input mt-1"
+          inputMode="numeric"
+          autoComplete="one-time-code"
+          value={code}
+          onChange={(event) => setCode(event.target.value)}
+          required
+        />
+      </label>
+      <div className="flex items-end gap-4">
+        <button className="btn-primary" type="submit" disabled={register.isPending}>
+          Register
+        </button>
+        {error && <p className="text-sm text-danger">{error}</p>}
+      </div>
+    </form>
+  );
+}
+
+function statusLabel(status: string): string {
+  if (status === "signed_outside") return "Signed outside Tally";
+  return status.replaceAll("_", " ");
 }
 
 function PackApprovals({

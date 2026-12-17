@@ -1,10 +1,13 @@
 //! Document routes. C1 decides who may call them. Approve is approver-only
 //! and asks for the one-time code. Verify is open to preparer and approver.
-//! A preparer is refused on approve. Retry filing and re-check are open to
-//! preparer and approver. Void is a later job.
+//! A preparer is refused on approve and on void approval. Retry filing and
+//! re-check are open to preparer and approver. A preparer may request a void.
 
 use crate::access::{self, Caller};
-use crate::doc_store::{self, DocError, NewLink, NewPack, NewType, ReviseInput, UploadInput};
+use crate::doc_store::{
+    self, CodeBody, DocError, ImportInput, NewLink, NewPack, NewType, ReasonBody, ReviseInput,
+    UploadInput,
+};
 use crate::AppState;
 use axum::extract::{DefaultBodyLimit, Extension, Multipart, Path, Query, State};
 use axum::http::{header, StatusCode};
@@ -23,8 +26,13 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/packs", get(list_packs).post(add_pack))
         .route("/packs/{id}/approve", axum::routing::post(approve_pack))
         .route("/verify", axum::routing::post(verify))
+        .route("/import", axum::routing::post(import_signed))
         .route("/", get(list_documents).post(upload))
         .route("/{id}/approve", axum::routing::post(approve_one))
+        .route("/{id}/void", axum::routing::post(request_void))
+        .route("/{id}/void-approve", axum::routing::post(approve_void))
+        .route("/{id}/void-reject", axum::routing::post(reject_void))
+        .route("/{id}/void-copy", get(file_void))
         .route("/{id}/filing/retry", axum::routing::post(retry_filing))
         .route("/{id}/filing/recheck", axum::routing::post(recheck_filing))
         .route("/{id}/signed", get(file_signed))
@@ -381,6 +389,100 @@ async fn read_verify_file(mut multipart: Multipart) -> Result<Vec<u8>, (StatusCo
     Err((StatusCode::BAD_REQUEST, "file is required".into()))
 }
 
+async fn request_void(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<i64>,
+    Json(body): Json<ReasonBody>,
+) -> Result<Json<doc_store::DocumentDetail>, (StatusCode, String)> {
+    doc_store::request_void(&state.db, &caller, id, &body.reason)
+        .await
+        .map(Json)
+        .map_err(fail)
+}
+
+async fn approve_void(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<i64>,
+    Json(body): Json<CodeBody>,
+) -> Result<Json<doc_store::DocumentDetail>, (StatusCode, String)> {
+    if access::preparer_refused_on_approve(caller.user.role, "/api/documents/void-approve")
+        || caller.user.role != Some(crate::auth::Role::Approver)
+    {
+        return Err((StatusCode::FORBIDDEN, "forbidden".into()));
+    }
+    doc_store::approve_void(
+        &state.db,
+        &doc_store::documents_dir(),
+        &caller,
+        id,
+        &body.code,
+    )
+    .await
+    .map(Json)
+    .map_err(fail)
+}
+
+async fn reject_void(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<i64>,
+    Json(body): Json<ReasonBody>,
+) -> Result<Json<doc_store::DocumentDetail>, (StatusCode, String)> {
+    if caller.user.role != Some(crate::auth::Role::Approver) {
+        return Err((StatusCode::FORBIDDEN, "forbidden".into()));
+    }
+    doc_store::reject_void(&state.db, &caller, id, &body.reason)
+        .await
+        .map(Json)
+        .map_err(fail)
+}
+
+async fn import_signed(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    multipart: Multipart,
+) -> Result<Json<doc_store::DocumentDetail>, (StatusCode, String)> {
+    if caller.user.role != Some(crate::auth::Role::Approver) {
+        return Err((StatusCode::FORBIDDEN, "forbidden".into()));
+    }
+    let (upload, code) = read_import(multipart).await?;
+    doc_store::import_signed(
+        &state.db,
+        &doc_store::documents_dir(),
+        &caller,
+        ImportInput { upload, code },
+    )
+    .await
+    .map(Json)
+    .map_err(fail)
+}
+
+async fn file_void(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<i64>,
+    Query(query): Query<ViewQuery>,
+) -> Result<axum::response::Response, (StatusCode, String)> {
+    let file = doc_store::read_void(&state.db, &doc_store::documents_dir(), &caller, id)
+        .await
+        .map_err(fail)?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/pdf".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                doc_store::content_disposition(&file.filename, query.view == Some(1)),
+            ),
+            (header::CACHE_CONTROL, "private, no-store".to_string()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+        ],
+        file.bytes,
+    )
+        .into_response())
+}
+
 async fn read_upload(mut multipart: Multipart) -> Result<UploadInput, (StatusCode, String)> {
     let mut filename = None;
     let mut bytes = None;
@@ -391,6 +493,7 @@ async fn read_upload(mut multipart: Multipart) -> Result<UploadInput, (StatusCod
     let mut pack_description = None;
     let mut dividend_amount = None;
     let mut settlement_method = None;
+    let mut replaces_document_id = None;
     while let Some(field) = multipart
         .next_field()
         .await
@@ -417,6 +520,7 @@ async fn read_upload(mut multipart: Multipart) -> Result<UploadInput, (StatusCod
                 "pack_description" => pack_description = Some(text),
                 "dividend_amount" => dividend_amount = Some(text),
                 "settlement_method" => settlement_method = Some(text),
+                "replaces_document_id" => replaces_document_id = text.trim().parse().ok(),
                 _ => {}
             }
         }
@@ -431,7 +535,73 @@ async fn read_upload(mut multipart: Multipart) -> Result<UploadInput, (StatusCod
         pack_description,
         dividend_amount,
         settlement_method,
+        replaces_document_id,
     })
+}
+
+async fn read_import(
+    mut multipart: Multipart,
+) -> Result<(UploadInput, String), (StatusCode, String)> {
+    let mut filename = None;
+    let mut bytes = None;
+    let mut type_id = None;
+    let mut description = None;
+    let mut document_date = None;
+    let mut dividend_pack_id = None;
+    let mut pack_description = None;
+    let mut dividend_amount = None;
+    let mut settlement_method = None;
+    let mut replaces_document_id = None;
+    let mut code = None;
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|_| (StatusCode::BAD_REQUEST, "upload could not be read".into()))?
+    {
+        let name = field.name().unwrap_or("").to_string();
+        if name == "file" {
+            filename = Some(field.file_name().unwrap_or("document.pdf").to_string());
+            let data = field
+                .bytes()
+                .await
+                .map_err(|_| (StatusCode::BAD_REQUEST, "upload could not be read".into()))?;
+            bytes = Some(data.to_vec());
+        } else {
+            let text = field
+                .text()
+                .await
+                .map_err(|_| (StatusCode::BAD_REQUEST, "upload could not be read".into()))?;
+            match name.as_str() {
+                "type_id" => type_id = text.trim().parse().ok(),
+                "description" => description = Some(text),
+                "document_date" => document_date = Some(text),
+                "dividend_pack_id" => dividend_pack_id = text.trim().parse().ok(),
+                "pack_description" => pack_description = Some(text),
+                "dividend_amount" => dividend_amount = Some(text),
+                "settlement_method" => settlement_method = Some(text),
+                "replaces_document_id" => replaces_document_id = text.trim().parse().ok(),
+                "code" => code = Some(text),
+                _ => {}
+            }
+        }
+    }
+    let upload = UploadInput {
+        filename: filename.ok_or((StatusCode::BAD_REQUEST, "pdf only".into()))?,
+        bytes: bytes.ok_or((StatusCode::BAD_REQUEST, "pdf only".into()))?,
+        type_id: type_id.ok_or((StatusCode::BAD_REQUEST, "unknown type".into()))?,
+        description: description.unwrap_or_default(),
+        document_date: document_date.unwrap_or_default(),
+        dividend_pack_id,
+        pack_description,
+        dividend_amount,
+        settlement_method,
+        replaces_document_id,
+    };
+    let code = code.unwrap_or_default();
+    if code.trim().is_empty() {
+        return Err((StatusCode::FORBIDDEN, "step-up refused".into()));
+    }
+    Ok((upload, code))
 }
 
 async fn read_revise(mut multipart: Multipart) -> Result<ReviseInput, (StatusCode, String)> {

@@ -467,6 +467,7 @@ mod tests {
     use super::*;
     use libsql::Builder;
 
+    const CARRIED_DOWN_SQL: &str = include_str!("../migrations/down/0030_document_carried.sql");
     const DOWN_SQL: &str = include_str!("../migrations/down/0029_document_model.sql");
     const FILE_HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -643,6 +644,7 @@ mod tests {
             before + 3
         );
 
+        conn.execute_batch(CARRIED_DOWN_SQL).await.unwrap();
         conn.execute_batch(DOWN_SQL).await.unwrap();
         assert_eq!(
             count(

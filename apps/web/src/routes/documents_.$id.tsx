@@ -21,6 +21,7 @@ interface Version {
   pack_label: string | null;
   settlement_method: string | null;
   has_amount: boolean;
+  amount_unmatched: boolean;
 }
 
 interface DocLink {
@@ -54,6 +55,15 @@ interface Detail {
   } | null;
   filing_status: string | null;
   filing_flag: string | null;
+  replaces_document_id: number | null;
+  replaces_display_id: string | null;
+  replaced_by: { id: number; display_id: string }[];
+  carried_journal: {
+    id: number;
+    display_id: string;
+    status: string;
+    journal_date: string;
+  } | null;
   actions: {
     withdraw: boolean;
     reject: boolean;
@@ -62,6 +72,9 @@ interface Detail {
     approve: boolean;
     retry_filing: boolean;
     recheck: boolean;
+    request_void: boolean;
+    approve_void: boolean;
+    reject_void: boolean;
   };
 }
 
@@ -87,6 +100,8 @@ function DocumentDetailPage() {
   const [journalId, setJournalId] = useState("");
   const [file, setFile] = useState<File | null>(null);
   const [code, setCode] = useState("");
+  const [voidReason, setVoidReason] = useState("");
+  const [voidCode, setVoidCode] = useState("");
   const [error, setError] = useState("");
 
   function refresh() {
@@ -150,6 +165,30 @@ function DocumentDetailPage() {
     onSuccess: refresh,
     onError: (err: ApiError) => setError(err.message),
   });
+  const requestVoid = useMutation({
+    mutationFn: () => api.post(`/api/documents/${id}/void`, { reason: voidReason }),
+    onSuccess: () => {
+      setVoidReason("");
+      refresh();
+    },
+    onError: (err: ApiError) => setError(err.message),
+  });
+  const approveVoid = useMutation({
+    mutationFn: () => api.post(`/api/documents/${id}/void-approve`, { code: voidCode }),
+    onSuccess: () => {
+      setVoidCode("");
+      refresh();
+    },
+    onError: (err: ApiError) => setError(err.message),
+  });
+  const rejectVoid = useMutation({
+    mutationFn: () => api.post(`/api/documents/${id}/void-reject`, { reason: voidReason }),
+    onSuccess: () => {
+      setVoidReason("");
+      refresh();
+    },
+    onError: (err: ApiError) => setError(err.message),
+  });
   const revise = useMutation({
     mutationFn: () => {
       const body = new FormData();
@@ -178,7 +217,7 @@ function DocumentDetailPage() {
         </Link>
         <h1 className="text-4xl mt-2">{doc.display_id}</h1>
         <p className="text-mid mt-2">
-          {doc.status.replaceAll("_", " ")}
+          {doc.status === "signed_outside" ? "Signed outside Tally" : doc.status.replaceAll("_", " ")}
           {doc.created_at_london ? ` · opened ${doc.created_at_london}` : ""}
         </p>
       </header>
@@ -209,6 +248,36 @@ function DocumentDetailPage() {
           {current.settlement_method && (
             <p className="text-sm text-mid">Settlement: {current.settlement_method}</p>
           )}
+          {current.amount_unmatched && (
+            <p className="text-sm text-danger">
+              The amount was not found in the voucher text. This does not block approval.
+            </p>
+          )}
+          {doc.carried_journal && (
+            <p className="text-sm">
+              Journal{" "}
+              <Link to="/journals/$id" params={{ id: String(doc.carried_journal.id) }}>
+                {doc.carried_journal.display_id}
+              </Link>{" "}
+              · {doc.carried_journal.status} · {doc.carried_journal.journal_date}
+            </p>
+          )}
+          {doc.replaces_display_id && doc.replaces_document_id && (
+            <p className="text-sm">
+              Replaces{" "}
+              <Link to="/documents/$id" params={{ id: String(doc.replaces_document_id) }}>
+                {doc.replaces_display_id}
+              </Link>
+            </p>
+          )}
+          {doc.replaced_by.map((item) => (
+            <p key={item.id} className="text-sm">
+              Replaced by{" "}
+              <Link to="/documents/$id" params={{ id: String(item.id) }}>
+                {item.display_id}
+              </Link>
+            </p>
+          ))}
           <p className="text-xs mono break-all">{current.sha256}</p>
           <div className="flex gap-3 pt-2">
             <a
@@ -286,7 +355,11 @@ function DocumentDetailPage() {
                 {item.to_document_display_id}
               </Link>
             )}
-            {item.to_journal_display_id && <span>{item.to_journal_display_id}</span>}
+            {item.to_journal_id != null && item.to_journal_display_id && (
+              <Link to="/journals/$id" params={{ id: String(item.to_journal_id) }}>
+                {item.to_journal_display_id}
+              </Link>
+            )}
             {item.created_at_london ? ` · ${item.created_at_london}` : ""}
           </p>
         ))}
@@ -383,6 +456,78 @@ function DocumentDetailPage() {
           <button className="btn-ghost text-sm" onClick={() => recheckFiling.mutate()}>
             Re-check OneDrive
           </button>
+        )}
+        {doc.status === "voided" && (
+          <a className="btn-ghost text-sm" href={`/api/documents/${doc.id}/void-copy`}>
+            Download VOID copy
+          </a>
+        )}
+        {doc.actions.request_void && (
+          <form
+            className="flex gap-2"
+            onSubmit={(event) => {
+              event.preventDefault();
+              setError("");
+              requestVoid.mutate();
+            }}
+          >
+            <input
+              className="input"
+              value={voidReason}
+              onChange={(event) => setVoidReason(event.target.value)}
+              placeholder="Reason for void"
+              required
+            />
+            <button className="btn-ghost" type="submit">
+              Request void
+            </button>
+          </form>
+        )}
+        {doc.actions.approve_void && (
+          <form
+            className="flex gap-2 items-end"
+            onSubmit={(event) => {
+              event.preventDefault();
+              setError("");
+              approveVoid.mutate();
+            }}
+          >
+            <label className="text-sm text-mid">
+              One-time code
+              <input
+                className="input mt-1"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                value={voidCode}
+                onChange={(event) => setVoidCode(event.target.value)}
+                required
+              />
+            </label>
+            <button className="btn-primary text-sm" type="submit">
+              Approve void
+            </button>
+          </form>
+        )}
+        {doc.actions.reject_void && (
+          <form
+            className="flex gap-2"
+            onSubmit={(event) => {
+              event.preventDefault();
+              setError("");
+              rejectVoid.mutate();
+            }}
+          >
+            <input
+              className="input"
+              value={voidReason}
+              onChange={(event) => setVoidReason(event.target.value)}
+              placeholder="Reason"
+              required
+            />
+            <button className="btn-ghost" type="submit">
+              Reject void
+            </button>
+          </form>
         )}
         {doc.actions.revise && (
           <form

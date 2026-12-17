@@ -61,6 +61,7 @@ function JournalsPage() {
   const [date, setDate] = useState("");
   const [narration, setNarration] = useState("");
   const [documentId, setDocumentId] = useState("");
+  const [backpost, setBackpost] = useState(false);
   const [lines, setLines] = useState<LineDraft[]>([emptyLine(), emptyLine()]);
   const [error, setError] = useState("");
 
@@ -70,6 +71,7 @@ function JournalsPage() {
         journal_date: date,
         narration,
         document_id: documentId ? Number(documentId) : null,
+        source: backpost ? "backpost" : "manual",
         lines: lines.map((line) => {
           const debit = toPence(line.debit);
           const credit = toPence(line.credit);
@@ -160,6 +162,14 @@ function JournalsPage() {
                 </option>
               ))}
             </select>
+          </label>
+          <label className="text-sm text-mid md:col-span-2 flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={backpost}
+              onChange={(event) => setBackpost(event.target.checked)}
+            />
+            Back-post for a document signed outside Tally
           </label>
         </div>
 

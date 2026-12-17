@@ -83,6 +83,9 @@ pub struct ProposeInput {
     pub document_id: Option<i64>,
     #[serde(default)]
     pub revises_journal_id: Option<i64>,
+    /// `manual` (the default) or `backpost`. A back-post stays proposed until John approves it.
+    #[serde(default)]
+    pub source: Option<String>,
     pub lines: Vec<LineInput>,
 }
 
@@ -377,8 +380,19 @@ pub async fn propose(
             ));
         }
     }
+    let source = match input.source.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("manual") => "manual",
+        Some("backpost") => "backpost",
+        Some(_) => return Err(JournalError::bad("unknown journal source")),
+    };
     if let Some(document_id) = input.document_id {
         ensure_document(db, document_id).await?;
+    }
+    if source == "backpost" {
+        let document_id = input
+            .document_id
+            .ok_or_else(|| JournalError::bad("a back-post links to a document signed outside Tally"))?;
+        ensure_signed_outside(db, document_id).await?;
     }
     let at = now_utc();
     begin(&db.conn).await?;
@@ -387,9 +401,10 @@ pub async fn propose(
         caller,
         &input.journal_date,
         &narration,
-        "manual",
+        source,
         None,
         input.revises_journal_id,
+        None,
         &lines,
         input.document_id,
         "journal_proposed",
@@ -533,6 +548,7 @@ pub async fn reverse(db: &Db, caller: &Caller, id: i64) -> Result<JournalDetail,
         &narration,
         "reversal",
         Some(current.id),
+        None,
         None,
         &lines,
         None,
@@ -761,6 +777,10 @@ fn approvable_source(source: &str) -> bool {
     matches!(source, "manual" | "reversal" | "backpost")
 }
 
+fn follows_document(source: &str) -> bool {
+    matches!(source, "document" | "void_reversal")
+}
+
 fn ensure_role(caller: &Caller) -> Result<(), JournalError> {
     if matches!(caller.user.role, Some(Role::Approver | Role::Preparer)) {
         Ok(())
@@ -909,6 +929,24 @@ async fn ensure_document(db: &Db, id: i64) -> Result<(), JournalError> {
     Ok(())
 }
 
+async fn ensure_signed_outside(db: &Db, id: i64) -> Result<(), JournalError> {
+    let mut rows = db
+        .conn
+        .query("SELECT status FROM document WHERE id = ?1", params![id])
+        .await
+        .map_err(db_err)?;
+    let Some(row) = rows.next().await.map_err(db_err)? else {
+        return Err(JournalError::bad("linked document was not found"));
+    };
+    let status: String = row.get(0).map_err(db_err)?;
+    if status != "signed_outside" {
+        return Err(JournalError::bad(
+            "a back-post links to a document signed outside Tally",
+        ));
+    }
+    Ok(())
+}
+
 async fn transition(
     db: &Db,
     caller: &Caller,
@@ -918,6 +956,9 @@ async fn transition(
     reason: Option<String>,
 ) -> Result<JournalDetail, JournalError> {
     let current = load_journal(db, caller, id).await?;
+    if follows_document(&current.source) {
+        return Err(JournalError::conflict("that journal follows its document"));
+    }
     if current.status != "proposed" {
         return Err(JournalError::conflict("that change is not allowed"));
     }
@@ -967,6 +1008,238 @@ async fn transition(
     }
 }
 
+/// Proposed journal for a dividend voucher. Runs on the caller's transaction.
+pub async fn propose_document_journal(
+    db: &Db,
+    caller: &Caller,
+    document_id: i64,
+    version_id: i64,
+    document_date: &str,
+    description: &str,
+    amount_pence: i64,
+    at: &str,
+) -> Result<i64, JournalError> {
+    if amount_pence <= 0 {
+        return Err(JournalError::bad("amount is not a number of pounds"));
+    }
+    let books = books(db).await?;
+    let lines = vec![
+        DraftLine {
+            category_id: books.dividends_id,
+            debit_pence: amount_pence,
+            credit_pence: 0,
+            memo: None,
+        },
+        DraftLine {
+            category_id: books.director_loan_id,
+            debit_pence: 0,
+            credit_pence: amount_pence,
+            memo: None,
+        },
+    ];
+    check_categories(db, &books, &lines).await?;
+    let mut narration = format!("Dividend voucher {description}");
+    if narration.chars().count() > TEXT_CAP {
+        narration = narration.chars().take(TEXT_CAP).collect();
+    }
+    insert_journal(
+        db,
+        caller,
+        document_date,
+        &narration,
+        "document",
+        None,
+        None,
+        Some(version_id),
+        &lines,
+        Some(document_id),
+        "journal_proposed",
+        None,
+        &format!("{{\"version_id\":{version_id}}}"),
+        at,
+    )
+    .await
+}
+
+/// Withdraw or reject the proposed journal carried by a document version.
+pub async fn close_document_journal(
+    db: &Db,
+    caller: &Caller,
+    version_id: i64,
+    status: &str,
+    reason: Option<&str>,
+    at: &str,
+) -> Result<(), JournalError> {
+    if status != "withdrawn" && status != "rejected" {
+        return Err(JournalError::internal());
+    }
+    let mut rows = db
+        .conn
+        .query(
+            "SELECT id FROM journal \
+             WHERE document_version_id = ?1 AND source = 'document' AND status = 'proposed'",
+            params![version_id],
+        )
+        .await
+        .map_err(db_err)?;
+    let Some(row) = rows.next().await.map_err(db_err)? else {
+        return Ok(());
+    };
+    let id: i64 = row.get(0).map_err(db_err)?;
+    drop(rows);
+    let changed = db
+        .conn
+        .execute(
+            "UPDATE journal SET status = ?1 \
+             WHERE id = ?2 AND status = 'proposed' AND source = 'document'",
+            params![status, id],
+        )
+        .await
+        .map_err(sql_err)?;
+    if changed != 1 {
+        return Err(JournalError::conflict("that change is not allowed"));
+    }
+    let event = if status == "withdrawn" {
+        "journal_withdrawn"
+    } else {
+        "journal_rejected"
+    };
+    write_audit(
+        db,
+        caller,
+        event,
+        &doc_store::journal_display_id(id),
+        reason,
+        None,
+        at,
+    )
+    .await
+}
+
+/// Approve the proposed journal carried by this version, on the caller's transaction.
+pub async fn approve_carried_journal(
+    db: &Db,
+    caller: &Caller,
+    version_id: i64,
+    step: &access::StepUp,
+    at: &str,
+) -> Result<Option<i64>, JournalError> {
+    let mut rows = db
+        .conn
+        .query(
+            "SELECT id FROM journal \
+             WHERE document_version_id = ?1 AND source = 'document' AND status = 'proposed'",
+            params![version_id],
+        )
+        .await
+        .map_err(db_err)?;
+    let Some(row) = rows.next().await.map_err(db_err)? else {
+        return Ok(None);
+    };
+    let id: i64 = row.get(0).map_err(db_err)?;
+    drop(rows);
+    post_journal(db, caller, id, step, at).await?;
+    Ok(Some(id))
+}
+
+/// Create and approve the reversing journal for a void, in the caller's transaction.
+pub async fn reverse_carried_journal(
+    db: &Db,
+    caller: &Caller,
+    document_id: i64,
+    version_id: i64,
+    step: &access::StepUp,
+    at: &str,
+) -> Result<Option<i64>, JournalError> {
+    let mut rows = db
+        .conn
+        .query(
+            "SELECT id, journal_date FROM journal \
+             WHERE document_version_id = ?1 AND source = 'document' AND status = 'approved'",
+            params![version_id],
+        )
+        .await
+        .map_err(db_err)?;
+    let Some(row) = rows.next().await.map_err(db_err)? else {
+        return Ok(None);
+    };
+    let original_id: i64 = row.get(0).map_err(db_err)?;
+    let date: String = row.get(1).map_err(db_err)?;
+    drop(rows);
+    let lines = load_lines(db, original_id).await?;
+    let swapped: Vec<DraftLine> = lines
+        .iter()
+        .map(|line| DraftLine {
+            category_id: line.category_id,
+            debit_pence: line.credit_pence,
+            credit_pence: line.debit_pence,
+            memo: line.memo.clone(),
+        })
+        .collect();
+    let display = doc_store::journal_display_id(original_id);
+    let narration = format!("Reversal of {display}");
+    let id = insert_journal(
+        db,
+        caller,
+        &date,
+        &narration,
+        "void_reversal",
+        Some(original_id),
+        None,
+        Some(version_id),
+        &swapped,
+        Some(document_id),
+        "journal_reversed",
+        None,
+        &format!("{{\"reverses\":\"{display}\"}}"),
+        at,
+    )
+    .await?;
+    post_journal(db, caller, id, step, at).await?;
+    Ok(Some(id))
+}
+
+async fn post_journal(
+    db: &Db,
+    caller: &Caller,
+    id: i64,
+    step: &access::StepUp,
+    at: &str,
+) -> Result<(), JournalError> {
+    let changed = db
+        .conn
+        .execute(
+            "UPDATE journal SET status = 'approved' WHERE id = ?1 AND status = 'proposed'",
+            params![id],
+        )
+        .await
+        .map_err(sql_err)?;
+    if changed != 1 {
+        return Err(JournalError::conflict("that change is not allowed"));
+    }
+    audit_chain::write_approval(
+        &db.conn,
+        NewApproval {
+            event_type: "journal_approve".into(),
+            document_id: None,
+            version_id: None,
+            journal_id: Some(id),
+            original_sha256: None,
+            signed_sha256: None,
+            stamped_body_sha256: None,
+            void_copy_sha256: None,
+            approver_user_id: step.approver_user_id,
+            approver_name: approver_name(&caller.user.username),
+            auth_method: step.auth_method.to_string(),
+            reason: None,
+            approved_at_utc: at.to_string(),
+        },
+    )
+    .await
+    .map_err(|_| JournalError::internal())?;
+    Ok(())
+}
+
 async fn insert_journal(
     db: &Db,
     caller: &Caller,
@@ -975,6 +1248,7 @@ async fn insert_journal(
     source: &str,
     reverses: Option<i64>,
     revises: Option<i64>,
+    version_id: Option<i64>,
     lines: &[DraftLine],
     document_id: Option<i64>,
     event_type: &str,
@@ -986,14 +1260,15 @@ async fn insert_journal(
         .execute(
             "INSERT INTO journal ( \
                 journal_date, narration, status, source, prepared_by, prepared_at, \
-                reverses_journal_id, revises_journal_id \
-             ) VALUES (?1, ?2, 'proposed', ?3, ?4, ?5, ?6, ?7)",
+                document_version_id, reverses_journal_id, revises_journal_id \
+             ) VALUES (?1, ?2, 'proposed', ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 date,
                 narration,
                 source,
                 caller.user.id,
                 at,
+                version_id,
                 reverses,
                 revises
             ],
@@ -1138,7 +1413,7 @@ async fn load_journal(db: &Db, caller: &Caller, id: i64) -> Result<JournalDetail
     } else {
         None
     };
-    let open = status == "proposed";
+    let open = status == "proposed" && !follows_document(&source);
     let staff = matches!(caller.user.role, Some(Role::Approver | Role::Preparer));
     let approver = caller.user.role == Some(Role::Approver);
     let manualish = approvable_source(&source);
@@ -1372,6 +1647,7 @@ mod tests {
             narration: "Synthetic test record".into(),
             document_id: None,
             revises_journal_id: None,
+            source: None,
             lines: vec![
                 LineInput {
                     category_id: left,
@@ -2048,5 +2324,71 @@ mod tests {
         assert!(types.contains(&"journal_withdrawn".to_string()));
         assert!(audit_chain::check(&db.conn).await.unwrap().intact());
         let _ = john;
+    }
+
+    #[tokio::test]
+    async fn a_document_journal_follows_the_document_and_a_backpost_stays_proposed() {
+        let db = test_db().await;
+        seed(&db).await;
+        let (john, preparer, _, _) = people(&db).await;
+        db.conn
+            .execute(
+                "INSERT INTO document (created_by, created_at, status) \
+                 VALUES (?1, '2026-12-17T00:00:00Z', 'signed_outside')",
+                params![preparer.user.id],
+            )
+            .await
+            .unwrap();
+        let mut rows = db.conn.query("SELECT last_insert_rowid()", ()).await.unwrap();
+        let signed_id: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();
+        drop(rows);
+        db.conn
+            .execute(
+                "INSERT INTO document (created_by, created_at, status) \
+                 VALUES (?1, '2026-12-17T00:00:00Z', 'pending')",
+                params![preparer.user.id],
+            )
+            .await
+            .unwrap();
+        let mut rows = db.conn.query("SELECT last_insert_rowid()", ()).await.unwrap();
+        let pending_id: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();
+        drop(rows);
+
+        let mut input = pair(129, 125, LINE);
+        input.document_id = Some(signed_id);
+        input.source = Some("backpost".into());
+        let backpost = propose(&db, &preparer, input).await.unwrap();
+        assert_eq!(backpost.status, "proposed");
+        assert_eq!(backpost.source, "backpost");
+        assert_eq!(backpost.document_id, Some(signed_id));
+        let seen = get_journal(&db, &john, backpost.id).await.unwrap();
+        assert!(seen.can_approve);
+        assert_eq!(seen.status, "proposed");
+
+        let mut wrong = pair(129, 125, LINE);
+        wrong.document_id = Some(pending_id);
+        wrong.source = Some("backpost".into());
+        assert_eq!(
+            propose(&db, &preparer, wrong).await.unwrap_err().message,
+            "a back-post links to a document signed outside Tally"
+        );
+
+        db.conn
+            .execute(
+                "INSERT INTO journal ( \
+                    journal_date, narration, status, source, prepared_by, prepared_at \
+                 ) VALUES ('2026-12-16', 'Synthetic test record', 'proposed', 'document', ?1, '2026-12-17T00:00:00Z')",
+                params![preparer.user.id],
+            )
+            .await
+            .unwrap();
+        let mut rows = db.conn.query("SELECT last_insert_rowid()", ()).await.unwrap();
+        let carried: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();
+        let refused = withdraw(&db, &preparer, carried).await.unwrap_err();
+        assert_eq!(refused.message, "that journal follows its document");
+        let still = get_journal(&db, &john, carried).await.unwrap();
+        assert_eq!(still.status, "proposed");
+        assert!(!still.can_withdraw);
+        assert!(!still.can_approve);
     }
 }

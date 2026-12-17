@@ -61,6 +61,21 @@ pub fn sign_pdf(original: &[u8], request: SignRequest<'_>) -> Result<SignOutput,
     })
 }
 
+/// Signed pages plus a void note. A diagonal VOID mark is drawn on every page,
+/// including the note. The signed bytes passed in are not modified.
+pub fn void_pdf(signed: &[u8], note_lines: &[String]) -> Result<Vec<u8>, SignError> {
+    let mut doc = Document::load_mem(signed).map_err(|_| SignError)?;
+    append_void_note(&mut doc, note_lines)?;
+    let ids: Vec<ObjectId> = doc.get_pages().values().copied().collect();
+    if ids.is_empty() {
+        return Err(SignError);
+    }
+    for id in ids {
+        mark_void(&mut doc, id)?;
+    }
+    save(&mut doc)
+}
+
 /// A small valid PDF for tests and for checking landscape and rotated pages.
 pub fn sample_pdf(pages: &[SamplePage]) -> Result<Vec<u8>, SignError> {
     let mut doc = Document::with_version("1.4");
@@ -206,6 +221,138 @@ fn append_certificate(doc: &mut Document, stamp: &str, lines: &[String]) -> Resu
     let resources = dictionary!(
         "Font" => dictionary! {
             "TallyStamp" => font,
+        }
+    );
+    let pages_id = pages_object_id(doc)?;
+    let page_dict = dictionary!(
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), pdf_num(width), pdf_num(height)],
+        "Contents" => content_id,
+        "Resources" => resources,
+    );
+    let page_id = doc.add_object(page_dict);
+    let mut pages = doc
+        .get_object(pages_id)
+        .map_err(|_| SignError)?
+        .as_dict()
+        .map_err(|_| SignError)?
+        .clone();
+    let mut kids = match pages.get(b"Kids").map_err(|_| SignError)? {
+        Object::Array(items) => items.clone(),
+        _ => return Err(SignError),
+    };
+    kids.push(Object::Reference(page_id));
+    let count = kids.len() as i64;
+    pages.set("Kids", kids);
+    pages.set("Count", count);
+    doc.objects.insert(pages_id, Object::Dictionary(pages));
+    Ok(())
+}
+
+fn mark_void(doc: &mut Document, page_id: ObjectId) -> Result<(), SignError> {
+    let (llx, lly, urx, ury, _) = page_box(doc, page_id)?;
+    let width = (urx - llx).abs().max(1.0);
+    let height = (ury - lly).abs().max(1.0);
+    let font = (width.min(height) / 8.0).clamp(18.0, 72.0).round() as i64;
+    let cx = llx + width / 2.0;
+    let cy = lly + height / 2.0;
+    let ops = vec![
+        Operation::new("q", vec![]),
+        Operation::new(
+            "RG",
+            vec![pdf_num(0.6), Object::Integer(0), Object::Integer(0)],
+        ),
+        Operation::new("w", vec![pdf_num(2.0)]),
+        Operation::new(
+            "m",
+            vec![pdf_num(llx + 12.0), pdf_num(lly + 12.0)],
+        ),
+        Operation::new(
+            "l",
+            vec![pdf_num(urx - 12.0), pdf_num(ury - 12.0)],
+        ),
+        Operation::new("S", vec![]),
+        Operation::new(
+            "m",
+            vec![pdf_num(llx + 12.0), pdf_num(ury - 12.0)],
+        ),
+        Operation::new(
+            "l",
+            vec![pdf_num(urx - 12.0), pdf_num(lly + 12.0)],
+        ),
+        Operation::new("S", vec![]),
+        Operation::new("BT", vec![]),
+        Operation::new(
+            "Tf",
+            vec![Object::Name(b"TallyStamp".to_vec()), Object::Integer(font)],
+        ),
+        Operation::new(
+            "rg",
+            vec![pdf_num(0.6), Object::Integer(0), Object::Integer(0)],
+        ),
+        Operation::new(
+            "Tm",
+            vec![
+                pdf_num(0.707),
+                pdf_num(0.707),
+                pdf_num(-0.707),
+                pdf_num(0.707),
+                pdf_num(cx - font as f32),
+                pdf_num(cy),
+            ],
+        ),
+        Operation::new("Tj", vec![Object::string_literal(b"VOID".to_vec())]),
+        Operation::new("ET", vec![]),
+        Operation::new("Q", vec![]),
+    ];
+    append_stream(doc, page_id, encode(&ops)?)?;
+    ensure_font(doc, page_id)?;
+    Ok(())
+}
+
+fn append_void_note(doc: &mut Document, lines: &[String]) -> Result<(), SignError> {
+    let width = 595.0;
+    let height = 842.0;
+    let mut ops = Vec::new();
+    let mut y = height - 48.0;
+    for line in lines {
+        for piece in wrap_line(&pdf_safe(line)) {
+            ops.push(Operation::new("BT", vec![]));
+            ops.push(Operation::new(
+                "Tf",
+                vec![Object::Name(b"TallyStamp".to_vec()), Object::Integer(9)],
+            ));
+            ops.push(Operation::new(
+                "rg",
+                vec![Object::Integer(0), Object::Integer(0), Object::Integer(0)],
+            ));
+            ops.push(Operation::new(
+                "Tm",
+                vec![
+                    Object::Integer(1),
+                    Object::Integer(0),
+                    Object::Integer(0),
+                    Object::Integer(1),
+                    pdf_num(36.0),
+                    pdf_num(y),
+                ],
+            ));
+            ops.push(Operation::new(
+                "Tj",
+                vec![Object::string_literal(piece.into_bytes())],
+            ));
+            ops.push(Operation::new("ET", vec![]));
+            y -= 13.0;
+        }
+    }
+    let bytes = encode(&ops)?;
+    let mut stream_dict = Dictionary::new();
+    stream_dict.set("Length", bytes.len() as i64);
+    let content_id = doc.add_object(Stream::new(stream_dict, bytes));
+    let resources = dictionary!(
+        "Font" => dictionary! {
+            "TallyStamp" => stamp_font(),
         }
     );
     let pages_id = pages_object_id(doc)?;
@@ -704,5 +851,39 @@ mod tests {
         let pages = page_texts(&signed.signed).unwrap();
         assert!(pages.iter().all(|page| page.contains(BST)));
         assert!(pages[0].contains("1 0 0 1 4 4 Tm"));
+    }
+
+    #[test]
+    fn void_marks_every_page_and_adds_the_note() {
+        let original = sample_pdf(&pages()).unwrap();
+        let signed = sign_pdf(
+            &original,
+            SignRequest {
+                stamp_line: GMT,
+                certificate_lines: &["Linked journal: none.".into()],
+            },
+        )
+        .unwrap();
+        let when = "16 Dec 2026 14:05 GMT";
+        let note = vec![
+            "VOID".into(),
+            "Reason: Synthetic test record".into(),
+            format!("When: {when}"),
+            "SHA-256 of the signed file: abc.".into(),
+        ];
+        let voided = void_pdf(&signed.signed, &note).unwrap();
+        assert_ne!(
+            crate::mail_safe::sha256_hex(&signed.signed),
+            crate::mail_safe::sha256_hex(&voided)
+        );
+        let pages = page_texts(&voided).unwrap();
+        assert_eq!(pages.len(), 7);
+        for page in &pages {
+            assert!(page.contains("VOID"), "{page}");
+        }
+        let note_page = pages.last().unwrap();
+        assert!(note_page.contains("Reason: Synthetic test record"));
+        assert!(note_page.contains(when));
+        assert!(note_page.contains("SHA-256 of the signed file"));
     }
 }

@@ -1,10 +1,12 @@
 //! Document store: upload checks, SHA-256 files, versions, types, packs,
-//! withdraw, reject, revise, navigation links, approval, and Verify.
+//! withdraw, reject, revise, navigation links, approval, Verify, void, and
+//! registering a document that was signed outside Tally.
 //!
-//! Approval stamps the file and appends a certificate. It does not file to
-//! OneDrive and it does not approve a journal. Nothing here deletes a document,
-//! a version, an approval, or an audit row. Times are stored in UTC and shown
-//! in Europe/London, because the container clock is UTC.
+//! A dividend voucher proposes a journal. One Approve approves the document
+//! and that journal together. A void files a VOID copy and, when the document
+//! carried an approved journal, reverses it in the same transaction. The signed
+//! original is not rewritten. Times are stored in UTC and shown in Europe/London,
+//! because the container clock is UTC.
 
 use crate::access::{self, Caller};
 use crate::audit_chain::{self, NewApproval, NewAudit};
@@ -160,6 +162,7 @@ pub struct UploadInput {
     pub pack_description: Option<String>,
     pub dividend_amount: Option<String>,
     pub settlement_method: Option<String>,
+    pub replaces_document_id: Option<i64>,
 }
 
 #[derive(Debug)]
@@ -250,7 +253,25 @@ pub struct DocumentDetail {
     pub approval: Option<ApprovalView>,
     pub filing_status: Option<String>,
     pub filing_flag: Option<String>,
+    pub replaces_document_id: Option<i64>,
+    pub replaces_display_id: Option<String>,
+    pub replaced_by: Vec<ReplacementJson>,
+    pub carried_journal: Option<CarriedJournal>,
     pub actions: Actions,
+}
+
+#[derive(Serialize)]
+pub struct ReplacementJson {
+    pub id: i64,
+    pub display_id: String,
+}
+
+#[derive(Serialize)]
+pub struct CarriedJournal {
+    pub id: i64,
+    pub display_id: String,
+    pub status: String,
+    pub journal_date: String,
 }
 
 #[derive(Serialize)]
@@ -324,6 +345,7 @@ pub struct VersionJson {
     pub pack_label: Option<String>,
     pub settlement_method: Option<String>,
     pub has_amount: bool,
+    pub amount_unmatched: bool,
 }
 
 #[derive(Serialize)]
@@ -354,6 +376,10 @@ pub struct Actions {
     pub approve: bool,
     pub retry_filing: bool,
     pub recheck: bool,
+    pub request_void: bool,
+    pub approve_void: bool,
+    pub reject_void: bool,
+    pub import_signed: bool,
 }
 
 pub struct StoredFile {
@@ -446,6 +472,13 @@ pub async fn upload(
         None,
     )
     .await?;
+    if let Some(replaces) = input.replaces_document_id {
+        ensure_replaces(db, replaces).await?;
+    }
+    let unmatched = match (kind.proposes_journal, amount) {
+        (true, Some(pence)) => amount_unmatched(&input.bytes, pence),
+        _ => false,
+    };
     let path = write_pdf(files_dir, &sha, &input.bytes).await?;
     let storage = path.to_string_lossy().to_string();
     let now = now_utc();
@@ -455,8 +488,9 @@ pub async fn upload(
         let pack_id = materialise_pack(&db.conn, caller, pack_id, &document_date, &now).await?;
         db.conn
             .execute(
-                "INSERT INTO document (created_by, created_at, status) VALUES (?1, ?2, 'pending')",
-                params![caller.user.id, now.clone()],
+                "INSERT INTO document (created_by, created_at, status, replaces_document_id) \
+                 VALUES (?1, ?2, 'pending', ?3)",
+                params![caller.user.id, now.clone(), input.replaces_document_id],
             )
             .await
             .map_err(map_sql)?;
@@ -479,6 +513,7 @@ pub async fn upload(
                 uploaded_at: &now,
                 amount,
                 settlement: settlement.as_deref(),
+                unmatched,
             },
         )
         .await?;
@@ -493,6 +528,21 @@ pub async fn upload(
             .map_err(map_sql)?;
         if changed != 1 {
             return Err(DocError::conflict("that change is not allowed"));
+        }
+        if kind.proposes_journal {
+            let pence = amount.ok_or_else(|| DocError::bad("amount is not a number of pounds"))?;
+            crate::journals::propose_document_journal(
+                db,
+                caller,
+                doc_id,
+                version_id,
+                &document_date,
+                &description,
+                pence,
+                &now,
+            )
+            .await
+            .map_err(from_journal)?;
         }
         write_event(
             &db.conn,
@@ -586,6 +636,10 @@ pub async fn revise(
         .await?;
         let pack_id = materialise_pack(&db.conn, caller, pack_id, &document_date, &now).await?;
         let version_no = current.version_no + 1;
+        let unmatched = match (kind.proposes_journal, amount) {
+            (true, Some(pence)) => amount_unmatched(&input.bytes, pence),
+            _ => false,
+        };
         insert_version(
             &db.conn,
             VersionInsert {
@@ -604,6 +658,7 @@ pub async fn revise(
                 uploaded_at: &now,
                 amount,
                 settlement: settlement.as_deref(),
+                unmatched,
             },
         )
         .await?;
@@ -619,6 +674,31 @@ pub async fn revise(
             .map_err(map_sql)?;
         if changed != 1 {
             return Err(DocError::conflict("that change is not allowed"));
+        }
+        crate::journals::close_document_journal(
+            db,
+            caller,
+            current.version_id,
+            "rejected",
+            None,
+            &now,
+        )
+        .await
+        .map_err(from_journal)?;
+        if kind.proposes_journal {
+            let pence = amount.ok_or_else(|| DocError::bad("amount is not a number of pounds"))?;
+            crate::journals::propose_document_journal(
+                db,
+                caller,
+                id,
+                version_id,
+                &document_date,
+                &description,
+                pence,
+                &now,
+            )
+            .await
+            .map_err(from_journal)?;
         }
         write_event(
             &db.conn,
@@ -672,6 +752,16 @@ pub async fn withdraw(db: &Db, caller: &Caller, id: i64) -> Result<DocumentDetai
         if changed != 1 {
             return Err(DocError::conflict("that change is not allowed"));
         }
+        crate::journals::close_document_journal(
+            db,
+            caller,
+            current.version_id,
+            "withdrawn",
+            None,
+            &now,
+        )
+        .await
+        .map_err(from_journal)?;
         write_event(
             &db.conn,
             caller,
@@ -726,6 +816,16 @@ pub async fn reject(
         if changed != 1 {
             return Err(DocError::conflict("that change is not allowed"));
         }
+        crate::journals::close_document_journal(
+            db,
+            caller,
+            current.version_id,
+            "rejected",
+            Some(&reason),
+            &now,
+        )
+        .await
+        .map_err(from_journal)?;
         write_event(
             &db.conn,
             caller,
@@ -999,6 +1099,7 @@ fn is_document_status(status: &str) -> bool {
     matches!(
         status,
         "pending" | "approved" | "withdrawn" | "revision_needed" | "void_requested" | "voided"
+            | "signed_outside"
     )
 }
 
@@ -1110,6 +1211,7 @@ struct VersionInsert<'a> {
     uploaded_at: &'a str,
     amount: Option<i64>,
     settlement: Option<&'a str>,
+    unmatched: bool,
 }
 
 async fn insert_version(conn: &libsql::Connection, row: VersionInsert<'_>) -> Result<(), DocError> {
@@ -1117,8 +1219,9 @@ async fn insert_version(conn: &libsql::Connection, row: VersionInsert<'_>) -> Re
         "INSERT INTO document_version (
             document_id, version_no, type_id, description, document_date,
             dividend_pack_id, original_filename, sha256, size_bytes, page_count,
-            storage_path, uploaded_by, uploaded_at, dividend_amount_pence, settlement_method
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            storage_path, uploaded_by, uploaded_at, dividend_amount_pence, settlement_method,
+            amount_unmatched
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             row.document_id,
             row.version_no,
@@ -1135,6 +1238,7 @@ async fn insert_version(conn: &libsql::Connection, row: VersionInsert<'_>) -> Re
             row.uploaded_at,
             row.amount,
             row.settlement,
+            if row.unmatched { 1 } else { 0 },
         ],
     )
     .await
@@ -1221,7 +1325,8 @@ async fn load(db: &Db, caller: &Caller, id: i64) -> Result<DocumentDetail, DocEr
     let mut rows = db
         .conn
         .query(
-            "SELECT id, status, created_at, current_version_id FROM document WHERE id = ?1",
+            "SELECT id, status, created_at, current_version_id, replaces_document_id \
+             FROM document WHERE id = ?1",
             params![id],
         )
         .await
@@ -1233,18 +1338,25 @@ async fn load(db: &Db, caller: &Caller, id: i64) -> Result<DocumentDetail, DocEr
     let status: String = row.get(1).map_err(map_sql)?;
     let created_at: String = row.get(2).map_err(map_sql)?;
     let current_version_id: Option<i64> = row.get(3).map_err(map_sql)?;
+    let replaces_document_id: Option<i64> = row.get(4).map_err(map_sql)?;
     let versions = load_versions(db, id).await?;
     let current = versions.iter().find(|v| Some(v.id) == current_version_id);
     let uploaded_by_id = current_uploaded_by(db, current_version_id).await?;
     let filing = crate::filing::view(&db.conn, id, &status).await?;
+    let approver = caller.user.role == Some(Role::Approver);
+    let staff = matches!(caller.user.role, Some(Role::Approver | Role::Preparer));
     let actions = Actions {
         withdraw: status == "pending" && may_withdraw(caller, uploaded_by_id),
-        reject: status == "pending" && caller.user.role == Some(Role::Approver),
+        reject: status == "pending" && approver,
         revise: status == "revision_needed" && uploaded_by_id == Some(caller.user.id),
         link: true,
-        approve: status == "pending" && caller.user.role == Some(Role::Approver),
+        approve: status == "pending" && approver,
         retry_filing: filing.retry,
         recheck: filing.recheck,
+        request_void: status == "approved" && staff,
+        approve_void: status == "void_requested" && approver,
+        reject_void: status == "void_requested" && approver,
+        import_signed: approver,
     };
     let _ = current;
     Ok(DocumentDetail {
@@ -1260,6 +1372,10 @@ async fn load(db: &Db, caller: &Caller, id: i64) -> Result<DocumentDetail, DocEr
         approval: load_approval(db, id).await?,
         filing_flag: filing.flag,
         filing_status: filing.status,
+        replaces_display_id: replaces_document_id.map(display_id),
+        replaces_document_id,
+        replaced_by: load_replacements(db, id).await?,
+        carried_journal: load_carried(db, current_version_id).await?,
         actions,
     })
 }
@@ -1289,7 +1405,7 @@ async fn load_versions(db: &Db, id: i64) -> Result<Vec<VersionJson>, DocError> {
             "SELECT v.id, v.version_no, v.type_id, t.name, t.code, v.description, v.document_date, \
                     v.original_filename, v.sha256, v.size_bytes, v.page_count, u.username, v.uploaded_at, \
                     v.dividend_pack_id, p.document_date, p.short_description, v.settlement_method, \
-                    v.dividend_amount_pence \
+                    v.dividend_amount_pence, v.amount_unmatched \
              FROM document_version v \
              JOIN document_type t ON t.id = v.type_id \
              LEFT JOIN dividend_pack p ON p.id = v.dividend_pack_id \
@@ -1310,6 +1426,7 @@ async fn load_versions(db: &Db, id: i64) -> Result<Vec<VersionJson>, DocError> {
         };
         let uploaded_at: String = row.get(12).map_err(map_sql)?;
         let amount: Option<i64> = row.get(17).map_err(map_sql)?;
+        let unmatched: i64 = row.get(18).map_err(map_sql)?;
         out.push(VersionJson {
             id: row.get(0).map_err(map_sql)?,
             version_no: row.get(1).map_err(map_sql)?,
@@ -1329,6 +1446,7 @@ async fn load_versions(db: &Db, id: i64) -> Result<Vec<VersionJson>, DocError> {
             pack_label,
             settlement_method: row.get(16).map_err(map_sql)?,
             has_amount: amount.is_some(),
+            amount_unmatched: unmatched == 1,
         });
     }
     Ok(out)
@@ -2027,6 +2145,411 @@ pub async fn recheck_filing(
     load(db, caller, id).await
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReasonBody {
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodeBody {
+    pub code: String,
+}
+
+pub struct ImportInput {
+    pub upload: UploadInput,
+    pub code: String,
+}
+
+pub async fn request_void(
+    db: &Db,
+    caller: &Caller,
+    id: i64,
+    reason: &str,
+) -> Result<DocumentDetail, DocError> {
+    ensure_role(caller)?;
+    let reason = clean_text(reason, 500, "reason")?;
+    let now = now_utc();
+    begin(&db.conn).await?;
+    let result = async {
+        let current = lock_current(&db.conn, id).await?;
+        if current.status != "approved" {
+            return Err(DocError::conflict("that document is not approved"));
+        }
+        let changed = db
+            .conn
+            .execute(
+                "UPDATE document SET status = 'void_requested' WHERE id = ?1 AND status = 'approved'",
+                params![id],
+            )
+            .await
+            .map_err(map_sql)?;
+        if changed != 1 {
+            return Err(DocError::conflict("that change is not allowed"));
+        }
+        write_event(
+            &db.conn,
+            caller,
+            "void_request",
+            &display_id(id),
+            Some(reason.clone()),
+            json!({ "version_id": current.version_id }),
+            &now,
+        )
+        .await?;
+        Ok(id)
+    }
+    .await;
+    finish_doc(db, caller, result).await
+}
+
+pub async fn reject_void(
+    db: &Db,
+    caller: &Caller,
+    id: i64,
+    reason: &str,
+) -> Result<DocumentDetail, DocError> {
+    ensure_approver(caller)?;
+    let reason = clean_text(reason, 500, "reason")?;
+    let now = now_utc();
+    begin(&db.conn).await?;
+    let result = async {
+        let current = lock_current(&db.conn, id).await?;
+        if current.status != "void_requested" {
+            return Err(DocError::conflict("that document is not waiting for a void"));
+        }
+        let changed = db
+            .conn
+            .execute(
+                "UPDATE document SET status = 'approved' \
+                 WHERE id = ?1 AND status = 'void_requested'",
+                params![id],
+            )
+            .await
+            .map_err(map_sql)?;
+        if changed != 1 {
+            return Err(DocError::conflict("that change is not allowed"));
+        }
+        write_event(
+            &db.conn,
+            caller,
+            "void_rejected",
+            &display_id(id),
+            Some(reason),
+            json!({ "version_id": current.version_id }),
+            &now,
+        )
+        .await?;
+        Ok(id)
+    }
+    .await;
+    finish_doc(db, caller, result).await
+}
+
+pub async fn approve_void(
+    db: &Db,
+    files_dir: &Path,
+    caller: &Caller,
+    id: i64,
+    code: &str,
+) -> Result<DocumentDetail, DocError> {
+    ensure_approver(caller)?;
+    let source = load_source(&db.conn, id).await?;
+    if source.status != "void_requested" {
+        return Err(DocError::conflict("that document is not waiting for a void"));
+    }
+    let request = latest_void_request(db, id).await?;
+    let signed = read_signed_row(db, id).await?;
+    let signed_bytes = tokio::fs::read(&signed.storage)
+        .await
+        .map_err(|_| DocError::conflict("the file does not match"))?;
+    if mail_safe::sha256_hex(&signed_bytes) != signed.sha256 {
+        return Err(DocError::conflict("the file does not match"));
+    }
+    let at = now_utc();
+    let when = london_display(&at).ok_or_else(DocError::internal)?;
+    let note = vec![
+        "VOID".to_string(),
+        format!("Reason: {}", request.reason),
+        format!("Requested by {}.", request.by),
+        format!(
+            "Approved by {}.",
+            approver_display_name(&caller.user.username)
+        ),
+        format!("When: {when}, and UTC {at}."),
+        format!("SHA-256 of the signed file: {}.", signed.sha256),
+        "The signed original is unchanged.".to_string(),
+    ];
+    let voided = pdf_sign::void_pdf(&signed_bytes, &note).map_err(|_| DocError::bad("could not parse pdf"))?;
+    let void_sha = mail_safe::sha256_hex(&voided);
+    let step = require_step(db, caller, code).await?;
+    let path = write_pdf(files_dir, &void_sha, &voided).await?;
+    let storage = path.to_string_lossy().to_string();
+    let signed_sha = signed.sha256.clone();
+    begin(&db.conn).await?;
+    let result = async {
+        let current = load_source(&db.conn, id).await?;
+        if current.status != "void_requested" || current.version_id != source.version_id {
+            return Err(DocError::conflict("the document changed"));
+        }
+        let still = read_signed_row(db, id).await?;
+        if still.sha256 != signed_sha {
+            return Err(DocError::conflict("the file does not match"));
+        }
+        db.conn
+            .execute(
+                "INSERT INTO signed_file \
+                    (document_id, version_id, kind, sha256, storage_path, created_at) \
+                 VALUES (?1, ?2, 'void', ?3, ?4, ?5)",
+                params![id, current.version_id, void_sha.clone(), storage, at.clone()],
+            )
+            .await
+            .map_err(map_sql)?;
+        audit_chain::write_approval(
+            &db.conn,
+            NewApproval {
+                event_type: "void".into(),
+                document_id: Some(id),
+                version_id: Some(current.version_id),
+                journal_id: None,
+                original_sha256: None,
+                signed_sha256: Some(signed_sha.clone()),
+                stamped_body_sha256: None,
+                void_copy_sha256: Some(void_sha.clone()),
+                approver_user_id: step.approver_user_id,
+                approver_name: approver_display_name(&caller.user.username),
+                auth_method: step.auth_method.to_string(),
+                reason: Some(request.reason.clone()),
+                approved_at_utc: at.clone(),
+            },
+        )
+        .await
+        .map_err(|_| DocError::internal())?;
+        crate::journals::reverse_carried_journal(
+            db,
+            caller,
+            id,
+            current.version_id,
+            &step,
+            &at,
+        )
+        .await
+        .map_err(from_journal)?;
+        let changed = db
+            .conn
+            .execute(
+                "UPDATE document SET status = 'voided' \
+                 WHERE id = ?1 AND status = 'void_requested'",
+                params![id],
+            )
+            .await
+            .map_err(map_sql)?;
+        if changed != 1 {
+            return Err(DocError::conflict("that change is not allowed"));
+        }
+        let job_id = crate::filing::insert_void_job(&db.conn, id, &at).await?;
+        write_event(
+            &db.conn,
+            caller,
+            "void_approved",
+            &display_id(id),
+            Some(request.reason.clone()),
+            json!({
+                "version_id": current.version_id,
+                "void_copy_sha256": void_sha,
+                "signed_sha256": signed_sha,
+            }),
+            &at,
+        )
+        .await?;
+        Ok(job_id)
+    }
+    .await;
+    match result {
+        Ok(job_id) => {
+            commit(&db.conn).await?;
+            let root = crate::filing::data_root_from_files(files_dir);
+            if let Err(err) = crate::filing::write_manifest(db, &root, job_id).await {
+                tracing::error!("filing manifest {job_id}: {}", err.message);
+            }
+            load(db, caller, id).await
+        }
+        Err(err) => {
+            rollback(&db.conn).await;
+            Err(err)
+        }
+    }
+}
+
+pub async fn import_signed(
+    db: &Db,
+    files_dir: &Path,
+    caller: &Caller,
+    input: ImportInput,
+) -> Result<DocumentDetail, DocError> {
+    ensure_approver(caller)?;
+    let upload = input.upload;
+    let description = clean_text(&upload.description, 500, "description")?;
+    let document_date = clean_date(&upload.document_date)?;
+    let filename = safe_store_name(&upload.filename);
+    let pages = inspect_pdf_import(&upload.bytes)?;
+    let sha = mail_safe::sha256_hex(&upload.bytes);
+    let kind = load_type(db, upload.type_id).await?;
+    let (pack_id, amount, settlement) = resolve_pack_and_amount(
+        db,
+        &kind,
+        upload.dividend_pack_id,
+        upload.pack_description.as_deref(),
+        upload.dividend_amount.as_deref(),
+        upload.settlement_method.as_deref(),
+        None,
+    )
+    .await?;
+    if let Some(replaces) = upload.replaces_document_id {
+        ensure_replaces(db, replaces).await?;
+    }
+    let unmatched = match (kind.proposes_journal, amount) {
+        (true, Some(pence)) => amount_unmatched(&upload.bytes, pence),
+        _ => false,
+    };
+    let step = require_step(db, caller, &input.code).await?;
+    let path = write_pdf(files_dir, &sha, &upload.bytes).await?;
+    let storage = path.to_string_lossy().to_string();
+    let now = now_utc();
+    begin(&db.conn).await?;
+    let created = async {
+        let pack_id = materialise_pack(&db.conn, caller, pack_id, &document_date, &now).await?;
+        db.conn
+            .execute(
+                "INSERT INTO document (created_by, created_at, status, replaces_document_id) \
+                 VALUES (?1, ?2, 'pending', ?3)",
+                params![caller.user.id, now.clone(), upload.replaces_document_id],
+            )
+            .await
+            .map_err(map_sql)?;
+        let doc_id = last_id(&db.conn).await?;
+        insert_version(
+            &db.conn,
+            VersionInsert {
+                document_id: doc_id,
+                version_no: 1,
+                type_id: kind.id,
+                description: &description,
+                document_date: &document_date,
+                pack_id,
+                filename: &filename,
+                sha: &sha,
+                size_bytes: upload.bytes.len() as i64,
+                pages,
+                storage: &storage,
+                uploaded_by: caller.user.id,
+                uploaded_at: &now,
+                amount,
+                settlement: settlement.as_deref(),
+                unmatched,
+            },
+        )
+        .await?;
+        let version_id = last_id(&db.conn).await?;
+        let changed = db
+            .conn
+            .execute(
+                "UPDATE document SET status = 'signed_outside', current_version_id = ?1 \
+                 WHERE id = ?2 AND status = 'pending' AND current_version_id IS NULL",
+                params![version_id, doc_id],
+            )
+            .await
+            .map_err(map_sql)?;
+        if changed != 1 {
+            return Err(DocError::conflict("that change is not allowed"));
+        }
+        db.conn
+            .execute(
+                "INSERT INTO signed_file \
+                    (document_id, version_id, kind, sha256, storage_path, created_at) \
+                 VALUES (?1, ?2, 'signed', ?3, ?4, ?5)",
+                params![doc_id, version_id, sha.clone(), storage.clone(), now.clone()],
+            )
+            .await
+            .map_err(map_sql)?;
+        audit_chain::write_approval(
+            &db.conn,
+            NewApproval {
+                event_type: "import_signed_outside".into(),
+                document_id: Some(doc_id),
+                version_id: Some(version_id),
+                journal_id: None,
+                original_sha256: Some(sha.clone()),
+                signed_sha256: Some(sha.clone()),
+                stamped_body_sha256: None,
+                void_copy_sha256: None,
+                approver_user_id: step.approver_user_id,
+                approver_name: approver_display_name(&caller.user.username),
+                auth_method: step.auth_method.to_string(),
+                reason: None,
+                approved_at_utc: now.clone(),
+            },
+        )
+        .await
+        .map_err(|_| DocError::internal())?;
+        let job_id = crate::filing::insert_recheck_job(&db.conn, doc_id, &now).await?;
+        write_event(
+            &db.conn,
+            caller,
+            "import_signed_outside",
+            &display_id(doc_id),
+            None,
+            json!({ "version_id": version_id, "sha256": sha }),
+            &now,
+        )
+        .await?;
+        Ok((doc_id, job_id))
+    }
+    .await;
+    match created {
+        Ok((doc_id, job_id)) => {
+            commit(&db.conn).await?;
+            let root = crate::filing::data_root_from_files(files_dir);
+            if let Err(err) = crate::filing::write_manifest(db, &root, job_id).await {
+                tracing::error!("filing manifest {job_id}: {}", err.message);
+            }
+            load(db, caller, doc_id).await
+        }
+        Err(err) => {
+            rollback(&db.conn).await;
+            Err(err)
+        }
+    }
+}
+
+pub async fn read_void(
+    db: &Db,
+    files_dir: &Path,
+    caller: &Caller,
+    id: i64,
+) -> Result<StoredFile, DocError> {
+    ensure_role(caller)?;
+    let mut rows = db
+        .conn
+        .query(
+            "SELECT storage_path FROM signed_file \
+             WHERE document_id = ?1 AND kind = 'void' ORDER BY id DESC LIMIT 1",
+            params![id],
+        )
+        .await
+        .map_err(map_sql)?;
+    let Some(row) = rows.next().await.map_err(map_sql)? else {
+        return Err(DocError::not_found());
+    };
+    let storage: String = row.get(0).map_err(map_sql)?;
+    let bytes = read_under(files_dir, &storage).await?;
+    Ok(StoredFile {
+        bytes,
+        filename: format!("{} VOID.pdf", display_id(id)),
+    })
+}
+
 async fn store_approvals(
     db: &Db,
     files_dir: &Path,
@@ -2089,6 +2612,18 @@ async fn store_approvals(
             )
             .await
             .map_err(|_| DocError::internal())?;
+            let journal_id = crate::journals::approve_carried_journal(
+                db,
+                caller,
+                item.source.version_id,
+                step,
+                at,
+            )
+            .await
+            .map_err(from_journal)?;
+            if journal_id.is_none() && version_proposes(&db.conn, item.source.version_id).await? {
+                return Err(DocError::conflict("the voucher has no journal"));
+            }
             let name = display_id(item.source.id);
             write_event(
                 &db.conn,
@@ -2216,9 +2751,12 @@ async fn linked_journal_line(db: &Db, version_id: i64) -> Result<String, DocErro
     let mut rows = db
         .conn
         .query(
-            "SELECT id FROM journal \
-             WHERE document_version_id = ?1 AND status = 'approved' \
-             ORDER BY id LIMIT 1",
+            "SELECT j.id, v.dividend_amount_pence \
+             FROM journal j \
+             JOIN document_version v ON v.id = j.document_version_id \
+             WHERE j.document_version_id = ?1 AND j.source = 'document' \
+               AND j.status IN ('proposed', 'approved') \
+             ORDER BY j.id DESC LIMIT 1",
             params![version_id],
         )
         .await
@@ -2227,7 +2765,15 @@ async fn linked_journal_line(db: &Db, version_id: i64) -> Result<String, DocErro
         return Ok("Linked journal: none.".to_string());
     };
     let id: i64 = row.get(0).map_err(map_sql)?;
-    Ok(format!("Linked journal: {}.", journal_display_id(id)))
+    let amount: Option<i64> = row.get(1).map_err(map_sql)?;
+    match amount {
+        Some(pence) => Ok(format!(
+            "Linked journal: {}, {}.",
+            journal_display_id(id),
+            pence_label(pence)
+        )),
+        None => Ok(format!("Linked journal: {}.", journal_display_id(id))),
+    }
 }
 
 async fn load_approval(db: &Db, id: i64) -> Result<Option<ApprovalView>, DocError> {
@@ -2435,6 +2981,236 @@ fn normal_sha(value: &str) -> Result<String, DocError> {
     }
 }
 
+fn from_journal(err: crate::journals::JournalError) -> DocError {
+    DocError {
+        status: err.status,
+        message: err.message,
+    }
+}
+
+async fn finish_doc(
+    db: &Db,
+    caller: &Caller,
+    result: Result<i64, DocError>,
+) -> Result<DocumentDetail, DocError> {
+    match result {
+        Ok(id) => {
+            commit(&db.conn).await?;
+            load(db, caller, id).await
+        }
+        Err(err) => {
+            rollback(&db.conn).await;
+            Err(err)
+        }
+    }
+}
+
+async fn ensure_replaces(db: &Db, id: i64) -> Result<(), DocError> {
+    let mut rows = db
+        .conn
+        .query("SELECT 1 FROM document WHERE id = ?1", params![id])
+        .await
+        .map_err(map_sql)?;
+    if rows.next().await.map_err(map_sql)?.is_none() {
+        return Err(DocError::bad("replacement target was not found"));
+    }
+    Ok(())
+}
+
+async fn version_proposes(conn: &libsql::Connection, version_id: i64) -> Result<bool, DocError> {
+    let mut rows = conn
+        .query(
+            "SELECT t.proposes_journal FROM document_version v \
+             JOIN document_type t ON t.id = v.type_id WHERE v.id = ?1",
+            params![version_id],
+        )
+        .await
+        .map_err(map_sql)?;
+    let Some(row) = rows.next().await.map_err(map_sql)? else {
+        return Ok(false);
+    };
+    let flag: i64 = row.get(0).map_err(map_sql)?;
+    Ok(flag == 1)
+}
+
+async fn load_replacements(db: &Db, id: i64) -> Result<Vec<ReplacementJson>, DocError> {
+    let mut rows = db
+        .conn
+        .query(
+            "SELECT id FROM document WHERE replaces_document_id = ?1 ORDER BY id",
+            params![id],
+        )
+        .await
+        .map_err(map_sql)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await.map_err(map_sql)? {
+        let replaced: i64 = row.get(0).map_err(map_sql)?;
+        out.push(ReplacementJson {
+            display_id: display_id(replaced),
+            id: replaced,
+        });
+    }
+    Ok(out)
+}
+
+async fn load_carried(db: &Db, version_id: Option<i64>) -> Result<Option<CarriedJournal>, DocError> {
+    let Some(version_id) = version_id else {
+        return Ok(None);
+    };
+    let mut rows = db
+        .conn
+        .query(
+            "SELECT id, status, journal_date FROM journal \
+             WHERE document_version_id = ?1 AND source = 'document' \
+             ORDER BY id DESC LIMIT 1",
+            params![version_id],
+        )
+        .await
+        .map_err(map_sql)?;
+    let Some(row) = rows.next().await.map_err(map_sql)? else {
+        return Ok(None);
+    };
+    let id: i64 = row.get(0).map_err(map_sql)?;
+    Ok(Some(CarriedJournal {
+        display_id: journal_display_id(id),
+        id,
+        status: row.get(1).map_err(map_sql)?,
+        journal_date: row.get(2).map_err(map_sql)?,
+    }))
+}
+
+struct SignedRow {
+    sha256: String,
+    storage: String,
+}
+
+async fn read_signed_row(db: &Db, id: i64) -> Result<SignedRow, DocError> {
+    let mut rows = db
+        .conn
+        .query(
+            "SELECT sha256, storage_path FROM signed_file \
+             WHERE document_id = ?1 AND kind = 'signed' ORDER BY id DESC LIMIT 1",
+            params![id],
+        )
+        .await
+        .map_err(map_sql)?;
+    let Some(row) = rows.next().await.map_err(map_sql)? else {
+        return Err(DocError::conflict("the file does not match"));
+    };
+    Ok(SignedRow {
+        sha256: row.get(0).map_err(map_sql)?,
+        storage: row.get(1).map_err(map_sql)?,
+    })
+}
+
+struct VoidAsk {
+    reason: String,
+    by: String,
+}
+
+async fn latest_void_request(db: &Db, id: i64) -> Result<VoidAsk, DocError> {
+    let mut rows = db
+        .conn
+        .query(
+            "SELECT reason, actor_name FROM audit_event \
+             WHERE event_type = 'void_request' AND target = ?1 \
+             ORDER BY seq DESC LIMIT 1",
+            params![display_id(id)],
+        )
+        .await
+        .map_err(map_sql)?;
+    let Some(row) = rows.next().await.map_err(map_sql)? else {
+        return Err(DocError::conflict("a reason is required"));
+    };
+    let reason: Option<String> = row.get(0).map_err(map_sql)?;
+    let by: String = row.get(1).map_err(map_sql)?;
+    let reason = reason.filter(|text| !text.trim().is_empty()).ok_or_else(|| DocError::bad("a reason is required"))?;
+    Ok(VoidAsk { reason, by })
+}
+
+async fn read_under(files_dir: &Path, storage: &str) -> Result<Vec<u8>, DocError> {
+    let path = PathBuf::from(storage);
+    let root = tokio::fs::canonicalize(files_dir)
+        .await
+        .map_err(|_| DocError::not_found())?;
+    let file = tokio::fs::canonicalize(&path)
+        .await
+        .map_err(|_| DocError::not_found())?;
+    if !file.starts_with(&root) {
+        return Err(DocError::not_found());
+    }
+    tokio::fs::read(&file)
+        .await
+        .map_err(|_| DocError::not_found())
+}
+
+fn inspect_pdf_import(bytes: &[u8]) -> Result<Option<i64>, DocError> {
+    check_size(bytes.len())?;
+    if !bytes.starts_with(b"%PDF-") {
+        return Err(DocError::bad("pdf only"));
+    }
+    if !pdf_parsed(bytes) {
+        return Err(DocError::bad("could not parse pdf"));
+    }
+    if has_pdf_token(bytes, b"/Encrypt") {
+        return Err(DocError::bad("encrypted pdf"));
+    }
+    Ok(page_count(bytes))
+}
+
+fn pence_label(pence: i64) -> String {
+    format!("{}.{:02}", pence / 100, pence.abs() % 100)
+}
+
+fn amount_unmatched(bytes: &[u8], pence: i64) -> bool {
+    match pdf_text(bytes) {
+        Ok(text) => !amount_seen(&text, pence),
+        Err(()) => true,
+    }
+}
+
+fn amount_seen(text: &str, pence: i64) -> bool {
+    let plain = pence_label(pence);
+    let grouped = grouped_pence(pence);
+    let folded = text.replace(',', "");
+    text.contains(&plain) || text.contains(&grouped) || folded.contains(&plain)
+}
+
+fn grouped_pence(pence: i64) -> String {
+    let whole = (pence / 100).abs().to_string();
+    let frac = pence.abs() % 100;
+    let mut chars: Vec<char> = whole.chars().rev().collect();
+    let mut out = String::new();
+    for (index, ch) in chars.drain(..).enumerate() {
+        if index > 0 && index % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    let whole: String = out.chars().rev().collect();
+    format!("{whole}.{frac:02}")
+}
+
+fn pdf_text(bytes: &[u8]) -> Result<String, ()> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!("tally-text-{}-{nanos}.pdf", std::process::id()));
+    std::fs::write(&path, bytes).map_err(|_| ())?;
+    let output = std::process::Command::new("pdftotext")
+        .arg("-layout")
+        .arg(&path)
+        .arg("-")
+        .output();
+    let _ = std::fs::remove_file(&path);
+    let output = output.map_err(|_| ())?;
+    if !output.status.success() {
+        return Err(());
+    }
+    String::from_utf8(output.stdout).map_err(|_| ())
+}
+
 fn map_sql(err: impl std::fmt::Display) -> DocError {
     let msg = err.to_string();
     tracing::error!("document sql: {msg}");
@@ -2537,6 +3313,7 @@ trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n0\n%%EOF\n";
             pack_description: None,
             dividend_amount: None,
             settlement_method: None,
+            replaces_document_id: None,
         }
     }
 
@@ -2958,6 +3735,7 @@ trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n0\n%%EOF\n";
                 pack_description: None,
                 dividend_amount: Some("1.00".into()),
                 settlement_method: Some("Credited to director's loan".into()),
+                replaces_document_id: None,
             },
         )
         .await;
@@ -2973,6 +3751,15 @@ trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n0\n%%EOF\n";
         .await
         .unwrap();
         assert_eq!(pack.label, "2026-12-16 Synthetic test record");
+        db.conn
+            .execute_batch(
+                "INSERT INTO categories (id, name, parent_id, created_at) VALUES \
+                    (14, 'RemixMix', NULL, 1), \
+                    (125, 'Business: Director Loan', 14, 1), \
+                    (129, 'Business: Dividends', 14, 1);",
+            )
+            .await
+            .unwrap();
         let doc = upload(
             &db,
             &dir,
@@ -2987,6 +3774,7 @@ trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n0\n%%EOF\n";
                 pack_description: None,
                 dividend_amount: Some("1.00".into()),
                 settlement_method: Some("Credited to director's loan".into()),
+                replaces_document_id: None,
             },
         )
         .await
@@ -2997,6 +3785,11 @@ trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n0\n%%EOF\n";
             Some("Credited to director's loan")
         );
         assert!(doc.versions[0].has_amount);
+        assert!(doc.versions[0].amount_unmatched);
+        assert_eq!(
+            doc.carried_journal.as_ref().map(|journal| journal.status.as_str()),
+            Some("proposed")
+        );
         let minute = upload(&db, &dir, &preparer, upload_minutes(minutes, "m.pdf"))
             .await
             .unwrap();
@@ -3053,7 +3846,7 @@ trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n0\n%%EOF\n";
             .await
             .unwrap();
         let lines: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();
-        assert_eq!(lines, 0);
+        assert_eq!(lines, 2);
         let mut rows = db
             .conn
             .query("SELECT status FROM journal WHERE id = 1", ())
@@ -3172,6 +3965,7 @@ trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n0\n%%EOF\n";
             pack_description,
             dividend_amount: None,
             settlement_method: None,
+            replaces_document_id: None,
         }
     }
 
@@ -3596,6 +4390,323 @@ trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n0\n%%EOF\n";
                 .all(|page| page.contains("Approved by John Lancaster")));
         }
         assert!(audit_chain::check(&db.conn).await.unwrap().intact());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_amount_check_matches_the_figure_and_only_warns() {
+        assert!(amount_seen("Synthetic test record 1.00", 100));
+        assert!(amount_seen("Synthetic test record 1,000.00", 100_000));
+        assert!(!amount_seen("Synthetic test record", 100));
+    }
+
+    #[tokio::test]
+    async fn da18_mj10_mj11_mj12_void_and_import() {
+        let db = test_db().await;
+        let dir = temp_dir();
+        db.conn
+            .execute_batch(
+                "INSERT INTO categories (id, name, parent_id, created_at) VALUES \
+                    (14, 'RemixMix', NULL, 1), \
+                    (125, 'Business: Director Loan', 14, 1), \
+                    (129, 'Business: Dividends', 14, 1);",
+            )
+            .await
+            .unwrap();
+        let preparer = caller(user_with_role(&db, "finance-preparer", Some("preparer"), 0).await);
+        let john = user_with_role(&db, "john", Some("approver"), 1).await;
+        let approver = caller(john.clone());
+        let secret = auth::fresh_totp_secret();
+        auth::save_totp_secret(&db, john.id, &secret, &auth::new_recovery_codes(1))
+            .await
+            .unwrap();
+        let code_for = |secret: &[u8]| {
+            let now = chrono::Utc::now().timestamp().max(0) as u64;
+            auth::make_totp(secret, "john")
+                .unwrap()
+                .generate((now / 30) * 30)
+        };
+        let fresh = || async {
+            db.conn
+                .execute(
+                    "UPDATE users SET last_totp_step = 0 WHERE id = ?1",
+                    params![john.id],
+                )
+                .await
+                .unwrap();
+            code_for(&secret)
+        };
+
+        let voucher = type_id(&db, "dividend_voucher").await;
+        let minutes = type_id(&db, "board_minutes").await;
+        let pack = add_pack(
+            &db,
+            &preparer,
+            NewPack {
+                document_date: "2026-12-16".into(),
+                short_description: "Synthetic test record".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let marked = sample("1.00", 0, false);
+        let doc = upload(
+            &db,
+            &dir,
+            &preparer,
+            UploadInput {
+                filename: "voucher.pdf".into(),
+                bytes: marked,
+                type_id: voucher,
+                description: "Synthetic test record".into(),
+                document_date: "2026-12-16".into(),
+                dividend_pack_id: Some(pack.id),
+                pack_description: None,
+                dividend_amount: Some("1.00".into()),
+                settlement_method: Some("Paid in cash from Tide".into()),
+                replaces_document_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        if std::process::Command::new("pdftotext")
+            .arg("-v")
+            .output()
+            .is_ok_and(|out| out.status.success() || !out.stderr.is_empty())
+        {
+            assert!(!doc.versions[0].amount_unmatched);
+        } else {
+            assert!(doc.versions[0].amount_unmatched);
+        }
+        let journal = doc.carried_journal.unwrap();
+        assert_eq!(journal.status, "proposed");
+        assert!(doc.links.iter().any(|link| link.to_journal_id == Some(journal.id)));
+
+        let plain = upload(&db, &dir, &preparer, upload_minutes(minutes, "minute.pdf"))
+            .await
+            .unwrap();
+        let code = fresh().await;
+        let approved = approve_document(
+            &db,
+            &dir,
+            &approver,
+            doc.id,
+            ApproveDocument {
+                code,
+                version_id: doc.versions[0].id,
+                sha256: doc.versions[0].sha256.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(approved.status, "approved");
+        assert_eq!(approved.carried_journal.as_ref().unwrap().status, "approved");
+        assert_eq!(
+            scalar(&db, "SELECT COUNT(*) FROM approval_event WHERE event_type = 'approve'").await,
+            1
+        );
+        assert_eq!(
+            scalar(
+                &db,
+                "SELECT COUNT(*) FROM approval_event WHERE event_type = 'journal_approve'"
+            )
+            .await,
+            1
+        );
+        let signed_before: String = {
+            let mut rows = db
+                .conn
+                .query(
+                    "SELECT sha256 FROM signed_file WHERE document_id = ?1 AND kind = 'signed'",
+                    params![doc.id],
+                )
+                .await
+                .unwrap();
+            rows.next().await.unwrap().unwrap().get(0).unwrap()
+        };
+        let pages = crate::pdf_sign::page_texts(&std::fs::read(dir.join(format!("{signed_before}.pdf"))).unwrap()).unwrap();
+        assert!(pages.iter().any(|page| page.contains(&journal.display_id)));
+
+        assert_eq!(
+            err_of(request_void(&db, &preparer, doc.id, "  ").await).message,
+            "a reason is required"
+        );
+        let asked = request_void(&db, &preparer, doc.id, "Synthetic test record")
+            .await
+            .unwrap();
+        assert_eq!(asked.status, "void_requested");
+        assert_eq!(
+            err_of(approve_void(&db, &dir, &preparer, doc.id, "000000").await).status,
+            StatusCode::FORBIDDEN
+        );
+        let code = fresh().await;
+        let voided = approve_void(&db, &dir, &approver, doc.id, &code)
+            .await
+            .unwrap();
+        assert_eq!(voided.status, "voided");
+        let signed_after: String = {
+            let mut rows = db
+                .conn
+                .query(
+                    "SELECT sha256 FROM signed_file WHERE document_id = ?1 AND kind = 'signed'",
+                    params![doc.id],
+                )
+                .await
+                .unwrap();
+            rows.next().await.unwrap().unwrap().get(0).unwrap()
+        };
+        assert_eq!(signed_after, signed_before);
+        let void_sha: String = {
+            let mut rows = db
+                .conn
+                .query(
+                    "SELECT sha256 FROM signed_file WHERE document_id = ?1 AND kind = 'void'",
+                    params![doc.id],
+                )
+                .await
+                .unwrap();
+            rows.next().await.unwrap().unwrap().get(0).unwrap()
+        };
+        assert_ne!(void_sha, signed_before);
+        let void_pages = crate::pdf_sign::page_texts(
+            &std::fs::read(dir.join(format!("{void_sha}.pdf"))).unwrap(),
+        )
+        .unwrap();
+        assert!(void_pages.iter().all(|page| page.contains("VOID")));
+        assert!(void_pages.iter().any(|page| page.contains("GMT") || page.contains("BST")));
+        let files: String = {
+            let mut rows = db
+                .conn
+                .query(
+                    "SELECT files FROM filing_job WHERE document_id = ?1 AND kind = 'void'",
+                    params![doc.id],
+                )
+                .await
+                .unwrap();
+            rows.next().await.unwrap().unwrap().get(0).unwrap()
+        };
+        assert!(files.contains("\"role\":\"void\"") || files.contains("\"role\": \"void\""));
+        assert!(files.contains("VOID"));
+        assert!(!files.contains("SIGNED"));
+        assert!(files.contains(&void_sha));
+        assert!(!files.contains(&signed_before));
+        let reversal_status: String = {
+            let mut rows = db
+                .conn
+                .query(
+                    "SELECT status FROM journal WHERE source = 'void_reversal'",
+                    (),
+                )
+                .await
+                .unwrap();
+            rows.next().await.unwrap().unwrap().get(0).unwrap()
+        };
+        assert_eq!(reversal_status, "approved");
+        let swapped: i64 = {
+            let mut rows = db
+                .conn
+                .query(
+                    "SELECT COUNT(*) FROM journal_line a \
+                     JOIN journal_line b ON a.category_id = b.category_id \
+                     JOIN journal original ON original.id = a.journal_id AND original.source = 'document' \
+                     JOIN journal reversal ON reversal.id = b.journal_id AND reversal.source = 'void_reversal' \
+                     WHERE a.debit_pence = b.credit_pence AND a.credit_pence = b.debit_pence",
+                    (),
+                )
+                .await
+                .unwrap();
+            rows.next().await.unwrap().unwrap().get(0).unwrap()
+        };
+        assert_eq!(swapped, 2);
+        assert!(audit_chain::check(&db.conn).await.unwrap().intact());
+
+        let replacement = upload(
+            &db,
+            &dir,
+            &preparer,
+            UploadInput {
+                filename: "replacement.pdf".into(),
+                bytes: MINIMAL_PDF.to_vec(),
+                type_id: minutes,
+                description: "Synthetic test record".into(),
+                document_date: "2026-12-16".into(),
+                dividend_pack_id: None,
+                pack_description: None,
+                dividend_amount: None,
+                settlement_method: None,
+                replaces_document_id: Some(doc.id),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(replacement.replaces_document_id, Some(doc.id));
+        let old = get_document(&db, &approver, doc.id).await.unwrap();
+        assert!(old.replaced_by.iter().any(|item| item.id == replacement.id));
+
+        let code = fresh().await;
+        let mut signed_outside = MINIMAL_PDF.to_vec();
+        signed_outside.extend_from_slice(b"\n/ByteRange [0 0 0 0]\n");
+        assert_eq!(
+            err_of(import_signed(
+                &db,
+                &dir,
+                &preparer,
+                ImportInput {
+                    upload: upload_minutes(minutes, "outside.pdf"),
+                    code: code.clone(),
+                },
+            )
+            .await)
+            .status,
+            StatusCode::FORBIDDEN
+        );
+        let imported = import_signed(
+            &db,
+            &dir,
+            &approver,
+            ImportInput {
+                upload: UploadInput {
+                    filename: "outside.pdf".into(),
+                    bytes: signed_outside.clone(),
+                    type_id: minutes,
+                    description: "Synthetic test record".into(),
+                    document_date: "2026-12-16".into(),
+                    dividend_pack_id: None,
+                    pack_description: None,
+                    dividend_amount: None,
+                    settlement_method: None,
+                    replaces_document_id: None,
+                },
+                code,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(imported.status, "signed_outside");
+        assert!(imported.carried_journal.is_none());
+        assert_eq!(
+            scalar(
+                &db,
+                "SELECT COUNT(*) FROM approval_event WHERE event_type = 'import_signed_outside'"
+            )
+            .await,
+            1
+        );
+        let kind: String = {
+            let mut rows = db
+                .conn
+                .query(
+                    "SELECT kind FROM filing_job WHERE document_id = ?1",
+                    params![imported.id],
+                )
+                .await
+                .unwrap();
+            rows.next().await.unwrap().unwrap().get(0).unwrap()
+        };
+        assert_eq!(kind, "recheck");
+        let stored = std::fs::read(dir.join(format!("{}.pdf", imported.versions[0].sha256))).unwrap();
+        assert_eq!(stored, signed_outside);
+        assert!(plain.id > 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
