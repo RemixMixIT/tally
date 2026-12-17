@@ -180,6 +180,9 @@ mod tests {
             "/api/journals/3/approve",
             "/journals/step-up",
             "/api/documents/step-up",
+            "/api/documents/verify",
+            "/api/documents/1/approve",
+            "/api/documents/packs/1/approve",
         ] {
             assert!(
                 !read_only_refuses(0, preparer, &Method::POST, path),

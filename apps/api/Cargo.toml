@@ -73,6 +73,8 @@ sha2 = "0.10"
 time = "0.3"
 # Downscale receipt photos before local tesseract. jpeg + png only.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+# Stamp and certificate pages. Free, used only inside this build. No PAdES.
+lopdf = "0.36"
 
 [profile.release]
 opt-level = "z"      # optimise for size

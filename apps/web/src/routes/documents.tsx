@@ -32,6 +32,9 @@ interface Summary {
   document_date: string | null;
   uploaded_by: string | null;
   uploaded_at_london: string | null;
+  sha256: string | null;
+  version_id: number | null;
+  dividend_pack_id: number | null;
 }
 
 const SETTLEMENTS = [
@@ -43,7 +46,8 @@ function DocumentsPage() {
   const qc = useQueryClient();
   const documents = useQuery({
     queryKey: ["documents"],
-    queryFn: () => api.get<{ documents: Summary[] }>("/api/documents"),
+    queryFn: () =>
+      api.get<{ documents: Summary[]; can_approve: boolean }>("/api/documents"),
   });
   const types = useQuery({
     queryKey: ["document-types"],
@@ -217,6 +221,18 @@ function DocumentsPage() {
         </div>
       </form>
 
+      {documents.data?.can_approve && (
+        <PackApprovals
+          documents={documents.data.documents}
+          packs={packs.data?.packs ?? []}
+          onDone={() => {
+            setError("");
+            qc.invalidateQueries({ queryKey: ["documents"] });
+            qc.invalidateQueries({ queryKey: ["documents-waiting"] });
+          }}
+        />
+      )}
+
       <div className="card overflow-x-auto">
         <table className="w-full text-sm">
           <thead className="text-left text-mid">
@@ -258,5 +274,102 @@ function DocumentsPage() {
         </table>
       </div>
     </div>
+  );
+}
+
+function PackApprovals({
+  documents,
+  packs,
+  onDone,
+}: {
+  documents: Summary[];
+  packs: PackRow[];
+  onDone: () => void;
+}) {
+  const groups = new Map<number, Summary[]>();
+  for (const doc of documents) {
+    if (doc.status !== "pending" || doc.dividend_pack_id == null || doc.version_id == null || !doc.sha256) {
+      continue;
+    }
+    const rows = groups.get(doc.dividend_pack_id) ?? [];
+    rows.push(doc);
+    groups.set(doc.dividend_pack_id, rows);
+  }
+  if (groups.size === 0) return null;
+  return (
+    <div className="space-y-4">
+      {[...groups.entries()].map(([packId, docs]) => (
+        <PackApproval key={packId} packId={packId} docs={docs} packs={packs} onDone={onDone} />
+      ))}
+    </div>
+  );
+}
+
+function PackApproval({
+  packId,
+  docs,
+  packs,
+  onDone,
+}: {
+  packId: number;
+  docs: Summary[];
+  packs: PackRow[];
+  onDone: () => void;
+}) {
+  const [code, setCode] = useState("");
+  const [error, setError] = useState("");
+  const label = packs.find((pack) => pack.id === packId)?.label ?? `Pack ${packId}`;
+  const approve = useMutation({
+    mutationFn: () =>
+      api.post(`/api/documents/packs/${packId}/approve`, {
+        code,
+        documents: docs.map((doc) => ({
+          id: doc.id,
+          version_id: doc.version_id,
+          sha256: doc.sha256,
+        })),
+      }),
+    onSuccess: () => {
+      setCode("");
+      setError("");
+      onDone();
+    },
+    onError: (err: ApiError) => setError(err.message || "could not approve"),
+  });
+  return (
+    <form
+      className="card p-6 space-y-3"
+      onSubmit={(event) => {
+        event.preventDefault();
+        approve.mutate();
+      }}
+    >
+      <h2 className="text-xl">Approve pack</h2>
+      <p className="text-sm text-mid">{label}. One code approves every pending document.</p>
+      <ul className="text-sm space-y-1">
+        {docs.map((doc) => (
+          <li key={doc.id}>
+            {doc.display_id} · {doc.description}
+          </li>
+        ))}
+      </ul>
+      <div className="flex gap-3 items-end">
+        <label className="text-sm text-mid">
+          One-time code
+          <input
+            className="input mt-1"
+            inputMode="numeric"
+            autoComplete="one-time-code"
+            value={code}
+            onChange={(event) => setCode(event.target.value)}
+            required
+          />
+        </label>
+        <button className="btn-primary text-sm" type="submit" disabled={approve.isPending}>
+          Approve pack
+        </button>
+      </div>
+      {error && <p className="text-sm text-danger">{error}</p>}
+    </form>
   );
 }

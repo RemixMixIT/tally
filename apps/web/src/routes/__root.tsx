@@ -27,6 +27,7 @@ import {
   Tags,
   Flag,
   FileText,
+  ShieldCheck,
   BookOpen,
   Banknote,
   Receipt,
@@ -126,6 +127,11 @@ function RootLayout() {
               {waiting.data.documents_waiting > 0
                 ? ` (${waiting.data.documents_waiting})`
                 : ""}
+            </NavItem>
+          )}
+          {waiting.data?.can_open && (
+            <NavItem to="/verify" icon={<ShieldCheck className="size-[18px]" />}>
+              Verify
             </NavItem>
           )}
           {waiting.data?.can_open && (

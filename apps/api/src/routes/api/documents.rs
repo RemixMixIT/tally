@@ -1,5 +1,6 @@
-//! Document routes. C1 decides who may call them. C3 stores the file, the
-//! versions, the types, and the links. Approve stays refused: it is a later job.
+//! Document routes. C1 decides who may call them. Approve is approver-only
+//! and asks for the one-time code. Verify is open to preparer and approver.
+//! A preparer is refused on approve. Filing and void are later jobs.
 
 use crate::access::{self, Caller};
 use crate::doc_store::{self, DocError, NewLink, NewPack, NewType, ReviseInput, UploadInput};
@@ -19,7 +20,11 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/step-up", axum::routing::post(super::step_up::post))
         .route("/types", get(list_types).post(add_type))
         .route("/packs", get(list_packs).post(add_pack))
+        .route("/packs/{id}/approve", axum::routing::post(approve_pack))
+        .route("/verify", axum::routing::post(verify))
         .route("/", get(list_documents).post(upload))
+        .route("/{id}/approve", axum::routing::post(approve_one))
+        .route("/{id}/signed", get(file_signed))
         .route("/{id}/file/{version_id}", get(file_version))
         .route("/{id}/file", get(file_current))
         .route("/{id}/versions", axum::routing::post(revise))
@@ -61,7 +66,10 @@ async fn list_documents(
     let documents = doc_store::list_documents(&state.db, &caller, query.status.as_deref())
         .await
         .map_err(fail)?;
-    Ok(Json(json!({ "documents": documents })))
+    Ok(Json(json!({
+        "documents": documents,
+        "can_approve": caller.user.role == Some(crate::auth::Role::Approver),
+    })))
 }
 
 async fn detail(
@@ -170,6 +178,77 @@ async fn reject(
         .map_err(fail)
 }
 
+async fn approve_one(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<i64>,
+    Json(body): Json<doc_store::ApproveDocument>,
+) -> Result<Json<doc_store::DocumentDetail>, (StatusCode, String)> {
+    if access::preparer_refused_on_approve(caller.user.role, "/api/documents/approve")
+        || caller.user.role != Some(crate::auth::Role::Approver)
+    {
+        return Err((StatusCode::FORBIDDEN, "forbidden".into()));
+    }
+    doc_store::approve_document(&state.db, &doc_store::documents_dir(), &caller, id, body)
+        .await
+        .map(Json)
+        .map_err(fail)
+}
+
+async fn approve_pack(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<i64>,
+    Json(body): Json<doc_store::ApprovePack>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    if access::preparer_refused_on_approve(caller.user.role, "/api/documents/packs/approve")
+        || caller.user.role != Some(crate::auth::Role::Approver)
+    {
+        return Err((StatusCode::FORBIDDEN, "forbidden".into()));
+    }
+    let documents =
+        doc_store::approve_pack(&state.db, &doc_store::documents_dir(), &caller, id, body)
+            .await
+            .map_err(fail)?;
+    Ok(Json(json!({ "documents": documents })))
+}
+
+async fn verify(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    multipart: Multipart,
+) -> Result<Json<doc_store::VerifyView>, (StatusCode, String)> {
+    let bytes = read_verify_file(multipart).await?;
+    doc_store::verify_bytes(&state.db, &caller, &bytes)
+        .await
+        .map(Json)
+        .map_err(fail)
+}
+
+async fn file_signed(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<i64>,
+    Query(query): Query<ViewQuery>,
+) -> Result<axum::response::Response, (StatusCode, String)> {
+    let file = doc_store::read_signed(&state.db, &doc_store::documents_dir(), &caller, id)
+        .await
+        .map_err(fail)?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/pdf".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                doc_store::content_disposition(&file.filename, query.view == Some(1)),
+            ),
+            (header::CACHE_CONTROL, "private, no-store".to_string()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+        ],
+        file.bytes,
+    )
+        .into_response())
+}
+
 async fn add_link(
     State(state): State<Arc<AppState>>,
     Extension(caller): Extension<Caller>,
@@ -254,6 +333,23 @@ async fn not_built(
         return (StatusCode::FORBIDDEN, "forbidden");
     }
     (StatusCode::NOT_FOUND, "not found")
+}
+
+async fn read_verify_file(mut multipart: Multipart) -> Result<Vec<u8>, (StatusCode, String)> {
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|_| (StatusCode::BAD_REQUEST, "upload could not be read".into()))?
+    {
+        if field.name().unwrap_or("") == "file" {
+            let data = field
+                .bytes()
+                .await
+                .map_err(|_| (StatusCode::BAD_REQUEST, "upload could not be read".into()))?;
+            return Ok(data.to_vec());
+        }
+    }
+    Err((StatusCode::BAD_REQUEST, "file is required".into()))
 }
 
 async fn read_upload(mut multipart: Multipart) -> Result<UploadInput, (StatusCode, String)> {

@@ -41,7 +41,18 @@ interface Detail {
   versions: Version[];
   links: DocLink[];
   rejection: { reason: string; by: string; at_london: string | null } | null;
-  actions: { withdraw: boolean; reject: boolean; revise: boolean; link: boolean };
+  approval: {
+    version_id: number;
+    original_sha256: string;
+    stamped_body_sha256: string;
+    signed_sha256: string;
+    approver_name: string;
+    approver_user_id: number;
+    auth_method: string;
+    approved_at_utc: string;
+    approved_at_london: string | null;
+  } | null;
+  actions: { withdraw: boolean; reject: boolean; revise: boolean; link: boolean; approve: boolean };
 }
 
 interface Summary {
@@ -65,6 +76,7 @@ function DocumentDetailPage() {
   const [linkTo, setLinkTo] = useState("");
   const [journalId, setJournalId] = useState("");
   const [file, setFile] = useState<File | null>(null);
+  const [code, setCode] = useState("");
   const [error, setError] = useState("");
 
   function refresh() {
@@ -95,6 +107,25 @@ function DocumentDetailPage() {
     onSuccess: () => {
       setLinkTo("");
       setJournalId("");
+      refresh();
+    },
+    onError: (err: ApiError) => setError(err.message),
+  });
+  const approve = useMutation({
+    mutationFn: () => {
+      const loaded = detail.data;
+      const version =
+        loaded?.versions.find((item) => item.id === loaded.current_version_id) ??
+        loaded?.versions.at(-1);
+      if (!version) throw { status: 400, message: "not found" } satisfies ApiError;
+      return api.post(`/api/documents/${id}/approve`, {
+        code,
+        version_id: version.id,
+        sha256: version.sha256,
+      });
+    },
+    onSuccess: () => {
+      setCode("");
       refresh();
     },
     onError: (err: ApiError) => setError(err.message),
@@ -160,18 +191,40 @@ function DocumentDetailPage() {
           )}
           <p className="text-xs mono break-all">{current.sha256}</p>
           <div className="flex gap-3 pt-2">
-            <a className="btn-ghost text-sm" href={`/api/documents/${doc.id}/file?view=1`}>
+            <a
+              className="btn-ghost text-sm"
+              href={doc.approval ? `/api/documents/${doc.id}/signed?view=1` : `/api/documents/${doc.id}/file?view=1`}
+            >
               View
             </a>
-            <a className="btn-ghost text-sm" href={`/api/documents/${doc.id}/file`}>
+            <a
+              className="btn-ghost text-sm"
+              href={doc.approval ? `/api/documents/${doc.id}/signed` : `/api/documents/${doc.id}/file`}
+            >
               Download
             </a>
           </div>
           <iframe
             title={doc.display_id}
             className="w-full h-[480px] mt-3 border border-thin"
-            src={`/api/documents/${doc.id}/file?view=1`}
+            src={doc.approval ? `/api/documents/${doc.id}/signed?view=1` : `/api/documents/${doc.id}/file?view=1`}
           />
+        </section>
+      )}
+
+      {doc.approval && (
+        <section className="card p-6 space-y-2">
+          <h2 className="text-xl">Approval</h2>
+          <p>
+            {doc.approval.approver_name}, Tally user ID {doc.approval.approver_user_id}
+          </p>
+          <p className="text-sm">{doc.approval.auth_method}</p>
+          <p className="text-sm text-mid">
+            {doc.approval.approved_at_london} · UTC {doc.approval.approved_at_utc}
+          </p>
+          <p className="text-xs mono break-all">Original {doc.approval.original_sha256}</p>
+          <p className="text-xs mono break-all">Stamped pages {doc.approval.stamped_body_sha256}</p>
+          <p className="text-xs mono break-all">Signed file {doc.approval.signed_sha256}</p>
         </section>
       )}
 
@@ -266,6 +319,31 @@ function DocumentDetailPage() {
             />
             <button className="btn-ghost" type="submit">
               Reject
+            </button>
+          </form>
+        )}
+        {doc.actions.approve && current && (
+          <form
+            className="flex gap-2 items-end"
+            onSubmit={(event) => {
+              event.preventDefault();
+              setError("");
+              approve.mutate();
+            }}
+          >
+            <label className="text-sm text-mid">
+              One-time code
+              <input
+                className="input mt-1"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                value={code}
+                onChange={(event) => setCode(event.target.value)}
+                required
+              />
+            </label>
+            <button className="btn-primary text-sm" type="submit">
+              Approve
             </button>
           </form>
         )}

@@ -1,15 +1,17 @@
-//! Document store for C3: upload checks, SHA-256 files, versions, types, packs,
-//! withdraw, reject, revise, and navigation links.
+//! Document store: upload checks, SHA-256 files, versions, types, packs,
+//! withdraw, reject, revise, navigation links, approval, and Verify.
 //!
-//! Approval, stamping, filing, and journals are later jobs. Nothing here deletes
-//! a document, a version, or an audit row. Times are stored in UTC and also
-//! returned for Europe/London, because the container clock is UTC.
+//! Approval stamps the file and appends a certificate. It does not file to
+//! OneDrive and it does not approve a journal. Nothing here deletes a document,
+//! a version, an approval, or an audit row. Times are stored in UTC and shown
+//! in Europe/London, because the container clock is UTC.
 
-use crate::access::Caller;
-use crate::audit_chain::{self, NewAudit};
+use crate::access::{self, Caller};
+use crate::audit_chain::{self, NewApproval, NewAudit};
 use crate::auth::Role;
 use crate::db::Db;
 use crate::mail_safe;
+use crate::pdf_sign::{self, SignRequest};
 use axum::http::StatusCode;
 use chrono::{DateTime, NaiveDate};
 use chrono_tz::Europe::London;
@@ -72,6 +74,12 @@ impl DocError {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: "internal error",
+        }
+    }
+    fn step_refused() -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            message: "step-up refused",
         }
     }
 }
@@ -222,6 +230,8 @@ pub struct Summary {
     pub uploaded_at: Option<String>,
     pub uploaded_at_london: Option<String>,
     pub sha256: Option<String>,
+    pub version_id: Option<i64>,
+    pub dividend_pack_id: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -235,7 +245,59 @@ pub struct DocumentDetail {
     pub versions: Vec<VersionJson>,
     pub links: Vec<LinkJson>,
     pub rejection: Option<RejectionJson>,
+    pub approval: Option<ApprovalView>,
     pub actions: Actions,
+}
+
+#[derive(Serialize)]
+pub struct ApprovalView {
+    pub version_id: i64,
+    pub original_sha256: String,
+    pub stamped_body_sha256: String,
+    pub signed_sha256: String,
+    pub approver_name: String,
+    pub approver_user_id: i64,
+    pub auth_method: String,
+    pub approved_at_utc: String,
+    pub approved_at_london: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApproveDocument {
+    pub code: String,
+    pub version_id: i64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackMember {
+    pub id: i64,
+    pub version_id: i64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovePack {
+    pub code: String,
+    pub documents: Vec<PackMember>,
+}
+
+#[derive(Serialize)]
+pub struct VerifyView {
+    pub matched: bool,
+    pub kind: Option<String>,
+    pub sha256: String,
+    pub display_id: Option<String>,
+    pub type_name: Option<String>,
+    pub approver_name: Option<String>,
+    pub approved_at_utc: Option<String>,
+    pub approved_at_london: Option<String>,
+    pub voided: bool,
+    pub audit_chain: String,
+    pub message: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -285,6 +347,7 @@ pub struct Actions {
     pub reject: bool,
     pub revise: bool,
     pub link: bool,
+    pub approve: bool,
 }
 
 pub struct StoredFile {
@@ -304,7 +367,7 @@ pub async fn list_documents(
         }
     }
     let sql = "SELECT d.id, d.status, t.name, v.description, v.original_filename, \
-               v.document_date, u.username, v.uploaded_at, v.sha256 \
+               v.document_date, u.username, v.uploaded_at, v.sha256, v.id, v.dividend_pack_id \
                FROM document d \
                LEFT JOIN document_version v ON v.id = d.current_version_id \
                LEFT JOIN document_type t ON t.id = v.type_id \
@@ -323,6 +386,8 @@ pub async fn list_documents(
         let uploaded_by: Option<String> = row.get(6).map_err(map_sql)?;
         let uploaded_at: Option<String> = row.get(7).map_err(map_sql)?;
         let sha256: Option<String> = row.get(8).map_err(map_sql)?;
+        let version_id: Option<i64> = row.get(9).map_err(map_sql)?;
+        let dividend_pack_id: Option<i64> = row.get(10).map_err(map_sql)?;
         out.push(Summary {
             id,
             display_id: display_id(id),
@@ -335,6 +400,8 @@ pub async fn list_documents(
             uploaded_at_london: uploaded_at.as_deref().and_then(london_display),
             uploaded_at,
             sha256,
+            version_id,
+            dividend_pack_id,
         });
     }
     Ok(out)
@@ -1163,6 +1230,7 @@ async fn load(db: &Db, caller: &Caller, id: i64) -> Result<DocumentDetail, DocEr
         reject: status == "pending" && caller.user.role == Some(Role::Approver),
         revise: status == "revision_needed" && uploaded_by_id == Some(caller.user.id),
         link: true,
+        approve: status == "pending" && caller.user.role == Some(Role::Approver),
     };
     let _ = current;
     Ok(DocumentDetail {
@@ -1175,6 +1243,7 @@ async fn load(db: &Db, caller: &Caller, id: i64) -> Result<DocumentDetail, DocEr
         versions,
         links: load_links(db, id).await?,
         rejection: load_rejection(db, &display_id(id)).await?,
+        approval: load_approval(db, id).await?,
         actions,
     })
 }
@@ -1607,6 +1676,715 @@ fn page_count(bytes: &[u8]) -> Option<i64> {
     }
 }
 
+struct ApprovalSource {
+    id: i64,
+    status: String,
+    version_id: i64,
+    version_no: i64,
+    type_name: String,
+    description: String,
+    document_date: String,
+    original_filename: String,
+    sha256: String,
+    storage_path: String,
+    uploaded_by: String,
+    uploaded_at: String,
+    pack_id: Option<i64>,
+}
+
+struct PreparedApproval {
+    source: ApprovalSource,
+    original_sha: String,
+    stamped_sha: String,
+    signed_sha: String,
+    signed: Vec<u8>,
+    storage: String,
+}
+
+struct VerifyHit {
+    kind: String,
+    id: i64,
+    status: String,
+    type_name: String,
+    approver_name: Option<String>,
+    approved_at_utc: Option<String>,
+}
+
+pub async fn approve_document(
+    db: &Db,
+    files_dir: &Path,
+    caller: &Caller,
+    id: i64,
+    input: ApproveDocument,
+) -> Result<DocumentDetail, DocError> {
+    ensure_approver(caller)?;
+    let at = now_utc();
+    let mut prepared =
+        vec![prepare_one(db, caller, id, &input.sha256, input.version_id, None, &at).await?];
+    let step = require_step(db, caller, &input.code).await?;
+    write_signed(files_dir, &mut prepared).await?;
+    store_approvals(db, caller, prepared, &step, &at, None).await?;
+    load(db, caller, id).await
+}
+
+pub async fn approve_pack(
+    db: &Db,
+    files_dir: &Path,
+    caller: &Caller,
+    pack_id: i64,
+    input: ApprovePack,
+) -> Result<Vec<DocumentDetail>, DocError> {
+    ensure_approver(caller)?;
+    let pending = pending_in_pack(db, pack_id).await?;
+    if pending.is_empty() {
+        return Err(DocError::conflict("nothing to approve"));
+    }
+    let mut requested: Vec<i64> = input.documents.iter().map(|member| member.id).collect();
+    requested.sort_unstable();
+    let unique = requested.len() == input.documents.len()
+        && requested.windows(2).all(|pair| pair[0] != pair[1]);
+    if !unique || requested != pending {
+        return Err(DocError::conflict("the pack does not match"));
+    }
+    let at = now_utc();
+    let mut prepared = Vec::with_capacity(input.documents.len());
+    for member in &input.documents {
+        prepared.push(
+            prepare_one(
+                db,
+                caller,
+                member.id,
+                &member.sha256,
+                member.version_id,
+                Some(pack_id),
+                &at,
+            )
+            .await?,
+        );
+    }
+    let step = require_step(db, caller, &input.code).await?;
+    let ids: Vec<i64> = prepared.iter().map(|item| item.source.id).collect();
+    write_signed(files_dir, &mut prepared).await?;
+    store_approvals(db, caller, prepared, &step, &at, Some(pack_id)).await?;
+    let mut details = Vec::with_capacity(ids.len());
+    for id in ids {
+        details.push(load(db, caller, id).await?);
+    }
+    Ok(details)
+}
+
+pub async fn verify_bytes(db: &Db, caller: &Caller, bytes: &[u8]) -> Result<VerifyView, DocError> {
+    ensure_role(caller)?;
+    check_size(bytes.len())?;
+    let sha = mail_safe::sha256_hex(bytes);
+    let chain = audit_chain::check_and_record(&db.conn)
+        .await
+        .map_err(|_| DocError::internal())?;
+    let intact = chain.intact();
+    let hit = find_hit(db, &sha).await?;
+    let view = VerifyView {
+        matched: hit.is_some(),
+        kind: hit.as_ref().map(|item| item.kind.clone()),
+        sha256: sha.clone(),
+        display_id: hit.as_ref().map(|item| display_id(item.id)),
+        type_name: hit.as_ref().map(|item| item.type_name.clone()),
+        approver_name: hit.as_ref().and_then(|item| item.approver_name.clone()),
+        approved_at_london: hit
+            .as_ref()
+            .and_then(|item| item.approved_at_utc.as_deref().and_then(london_display)),
+        approved_at_utc: hit.as_ref().and_then(|item| item.approved_at_utc.clone()),
+        voided: hit
+            .as_ref()
+            .is_some_and(|item| item.kind == "void" || item.status == "voided"),
+        audit_chain: if intact { "ok" } else { "broken" }.to_string(),
+        message: if intact {
+            None
+        } else {
+            Some("Audit chain broken".to_string())
+        },
+    };
+    let now = now_utc();
+    begin(&db.conn).await?;
+    let recorded = write_event(
+        &db.conn,
+        caller,
+        "verify",
+        view.display_id.as_deref().unwrap_or("verify"),
+        None,
+        json!({
+            "sha256": sha,
+            "result": if view.matched { "match" } else { "no_match" },
+            "matched": view.kind,
+        }),
+        &now,
+    )
+    .await;
+    match recorded {
+        Ok(()) => commit(&db.conn).await?,
+        Err(err) => {
+            rollback(&db.conn).await;
+            return Err(err);
+        }
+    }
+    Ok(view)
+}
+
+pub async fn read_signed(
+    db: &Db,
+    files_dir: &Path,
+    caller: &Caller,
+    id: i64,
+) -> Result<StoredFile, DocError> {
+    ensure_role(caller)?;
+    let mut rows = db
+        .conn
+        .query(
+            "SELECT storage_path FROM signed_file \
+             WHERE document_id = ?1 AND kind = 'signed' ORDER BY id DESC LIMIT 1",
+            params![id],
+        )
+        .await
+        .map_err(map_sql)?;
+    let Some(row) = rows.next().await.map_err(map_sql)? else {
+        return Err(DocError::not_found());
+    };
+    let storage: String = row.get(0).map_err(map_sql)?;
+    let path = PathBuf::from(&storage);
+    let root = tokio::fs::canonicalize(files_dir)
+        .await
+        .map_err(|_| DocError::not_found())?;
+    let file = tokio::fs::canonicalize(&path)
+        .await
+        .map_err(|_| DocError::not_found())?;
+    if !file.starts_with(&root) {
+        return Err(DocError::not_found());
+    }
+    let bytes = tokio::fs::read(&file)
+        .await
+        .map_err(|_| DocError::not_found())?;
+    Ok(StoredFile {
+        bytes,
+        filename: format!("{} SIGNED.pdf", display_id(id)),
+    })
+}
+
+async fn prepare_one(
+    db: &Db,
+    caller: &Caller,
+    id: i64,
+    shown_sha: &str,
+    shown_version: i64,
+    expect_pack: Option<i64>,
+    at: &str,
+) -> Result<PreparedApproval, DocError> {
+    let source = load_source(&db.conn, id).await?;
+    if source.status != "pending" {
+        return Err(DocError::conflict("that change is not allowed"));
+    }
+    if source.version_id != shown_version {
+        return Err(DocError::conflict("the document changed"));
+    }
+    if let Some(pack_id) = expect_pack {
+        if source.pack_id != Some(pack_id) {
+            return Err(DocError::conflict("the pack does not match"));
+        }
+    }
+    let shown = normal_sha(shown_sha)?;
+    let bytes = tokio::fs::read(&source.storage_path)
+        .await
+        .map_err(|_| DocError::conflict("the file does not match"))?;
+    let original_sha = mail_safe::sha256_hex(&bytes);
+    if original_sha != source.sha256 || original_sha != shown {
+        return Err(DocError::conflict("the file does not match"));
+    }
+    let name = approver_display_name(&caller.user.username);
+    let stamp = stamp_line(&name, at, &display_id(id))?;
+    let lines = certificate_lines(db, caller, &source, &name, at, &original_sha).await?;
+    let signed = pdf_sign::sign_pdf(
+        &bytes,
+        SignRequest {
+            stamp_line: &stamp,
+            certificate_lines: &lines,
+        },
+    )
+    .map_err(|_| DocError::bad("could not parse pdf"))?;
+    let stamped_sha = mail_safe::sha256_hex(&signed.stamped_body);
+    if !lines.iter().any(|line| line.contains(&stamped_sha)) {
+        tracing::error!("certificate was built before the stamped hash");
+        return Err(DocError::internal());
+    }
+    let signed_sha = mail_safe::sha256_hex(&signed.signed);
+    if signed
+        .signed
+        .windows(signed_sha.len())
+        .any(|window| window == signed_sha.as_bytes())
+    {
+        tracing::error!("signed file contains its own hash");
+        return Err(DocError::internal());
+    }
+    Ok(PreparedApproval {
+        source,
+        original_sha,
+        stamped_sha,
+        signed_sha,
+        signed: signed.signed,
+        storage: String::new(),
+    })
+}
+
+async fn certificate_lines(
+    db: &Db,
+    caller: &Caller,
+    source: &ApprovalSource,
+    approver_name: &str,
+    at: &str,
+    original_sha: &str,
+) -> Result<Vec<String>, DocError> {
+    let approved = london_display(at).ok_or_else(DocError::internal)?;
+    let uploaded =
+        london_display(&source.uploaded_at).unwrap_or_else(|| source.uploaded_at.clone());
+    let bytes = tokio::fs::read(&source.storage_path)
+        .await
+        .map_err(|_| DocError::conflict("the file does not match"))?;
+    let stamped = pdf_sign::sign_pdf(
+        &bytes,
+        SignRequest {
+            stamp_line: &stamp_line(approver_name, at, &display_id(source.id))?,
+            certificate_lines: &[],
+        },
+    )
+    .map_err(|_| DocError::bad("could not parse pdf"))?;
+    let _ = stamped.signed;
+    let stamped_sha = mail_safe::sha256_hex(&stamped.stamped_body);
+    let journal = linked_journal_line(db, source.version_id).await?;
+    Ok(vec![
+        format!(
+            "Approver: {approver_name}, Tally user ID {}.",
+            caller.user.id
+        ),
+        format!("How he signed in: {}.", caller.sign_in.auth_method()),
+        format!("Approved: {approved}, and UTC {at}."),
+        format!(
+            "Document: {}, {}, {}, {}, version {}.",
+            display_id(source.id),
+            source.type_name,
+            source.description,
+            source.document_date,
+            source.version_no
+        ),
+        format!("Original file name: {}.", source.original_filename),
+        format!("Uploaded by {} at {uploaded}.", source.uploaded_by),
+        format!("SHA-256 of the original upload: {original_sha}."),
+        format!("SHA-256 of the stamped pages: {stamped_sha}."),
+        journal,
+        "Check this file at Tally > Verify.".to_string(),
+    ])
+}
+
+async fn write_signed(dir: &Path, prepared: &mut [PreparedApproval]) -> Result<(), DocError> {
+    for item in prepared {
+        let path = write_pdf(dir, &item.signed_sha, &item.signed).await?;
+        item.storage = path.to_string_lossy().to_string();
+    }
+    Ok(())
+}
+
+async fn store_approvals(
+    db: &Db,
+    caller: &Caller,
+    prepared: Vec<PreparedApproval>,
+    step: &access::StepUp,
+    at: &str,
+    pack_id: Option<i64>,
+) -> Result<(), DocError> {
+    begin(&db.conn).await?;
+    let result = async {
+        let mut names = Vec::new();
+        for item in &prepared {
+            recheck(&db.conn, item).await?;
+            let changed = db
+                .conn
+                .execute(
+                    "UPDATE document SET status = 'approved' \
+                     WHERE id = ?1 AND status = 'pending' AND current_version_id = ?2",
+                    params![item.source.id, item.source.version_id],
+                )
+                .await
+                .map_err(map_sql)?;
+            if changed != 1 {
+                return Err(DocError::conflict("the document changed"));
+            }
+            db.conn
+                .execute(
+                    "INSERT INTO signed_file \
+                        (document_id, version_id, kind, sha256, storage_path, created_at) \
+                     VALUES (?1, ?2, 'signed', ?3, ?4, ?5)",
+                    params![
+                        item.source.id,
+                        item.source.version_id,
+                        item.signed_sha.clone(),
+                        item.storage.clone(),
+                        at,
+                    ],
+                )
+                .await
+                .map_err(map_sql)?;
+            audit_chain::write_approval(
+                &db.conn,
+                NewApproval {
+                    event_type: "approve".into(),
+                    document_id: Some(item.source.id),
+                    version_id: Some(item.source.version_id),
+                    journal_id: None,
+                    original_sha256: Some(item.original_sha.clone()),
+                    signed_sha256: Some(item.signed_sha.clone()),
+                    stamped_body_sha256: Some(item.stamped_sha.clone()),
+                    void_copy_sha256: None,
+                    approver_user_id: step.approver_user_id,
+                    approver_name: approver_display_name(&caller.user.username),
+                    auth_method: step.auth_method.to_string(),
+                    reason: None,
+                    approved_at_utc: at.to_string(),
+                },
+            )
+            .await
+            .map_err(|_| DocError::internal())?;
+            let name = display_id(item.source.id);
+            write_event(
+                &db.conn,
+                caller,
+                "document_approved",
+                &name,
+                None,
+                json!({
+                    "version_id": item.source.version_id,
+                    "original_sha256": item.original_sha,
+                    "stamped_body_sha256": item.stamped_sha,
+                    "signed_sha256": item.signed_sha,
+                }),
+                at,
+            )
+            .await?;
+            names.push(name);
+        }
+        if let Some(pack_id) = pack_id {
+            write_event(
+                &db.conn,
+                caller,
+                "pack_approved",
+                &format!("pack {pack_id}"),
+                None,
+                json!({ "pack_id": pack_id, "documents": names }),
+                at,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+    .await;
+    match result {
+        Ok(()) => commit(&db.conn).await,
+        Err(err) => {
+            rollback(&db.conn).await;
+            Err(err)
+        }
+    }
+}
+
+async fn recheck(conn: &libsql::Connection, item: &PreparedApproval) -> Result<(), DocError> {
+    let source = load_source(conn, item.source.id).await?;
+    if source.status != "pending"
+        || source.version_id != item.source.version_id
+        || source.sha256 != item.original_sha
+    {
+        return Err(DocError::conflict("the document changed"));
+    }
+    let bytes = tokio::fs::read(&source.storage_path)
+        .await
+        .map_err(|_| DocError::conflict("the file does not match"))?;
+    if mail_safe::sha256_hex(&bytes) != item.original_sha {
+        return Err(DocError::conflict("the file does not match"));
+    }
+    Ok(())
+}
+
+async fn load_source(conn: &libsql::Connection, id: i64) -> Result<ApprovalSource, DocError> {
+    let mut rows = conn
+        .query(
+            "SELECT d.status, v.id, v.version_no, t.name, v.description, v.document_date, \
+                    v.original_filename, v.sha256, v.storage_path, \
+                    COALESCE(u.username, 'unknown'), v.uploaded_at, v.dividend_pack_id \
+             FROM document d \
+             JOIN document_version v ON v.id = d.current_version_id \
+             JOIN document_type t ON t.id = v.type_id \
+             LEFT JOIN users u ON u.id = v.uploaded_by \
+             WHERE d.id = ?1",
+            params![id],
+        )
+        .await
+        .map_err(map_sql)?;
+    let Some(row) = rows.next().await.map_err(map_sql)? else {
+        return Err(DocError::not_found());
+    };
+    Ok(ApprovalSource {
+        id,
+        status: row.get(0).map_err(map_sql)?,
+        version_id: row.get(1).map_err(map_sql)?,
+        version_no: row.get(2).map_err(map_sql)?,
+        type_name: row.get(3).map_err(map_sql)?,
+        description: row.get(4).map_err(map_sql)?,
+        document_date: row.get(5).map_err(map_sql)?,
+        original_filename: row.get(6).map_err(map_sql)?,
+        sha256: row.get(7).map_err(map_sql)?,
+        storage_path: row.get(8).map_err(map_sql)?,
+        uploaded_by: row.get(9).map_err(map_sql)?,
+        uploaded_at: row.get(10).map_err(map_sql)?,
+        pack_id: row.get(11).map_err(map_sql)?,
+    })
+}
+
+async fn pending_in_pack(db: &Db, pack_id: i64) -> Result<Vec<i64>, DocError> {
+    let mut rows = db
+        .conn
+        .query(
+            "SELECT d.id FROM document d \
+             JOIN document_version v ON v.id = d.current_version_id \
+             WHERE v.dividend_pack_id = ?1 AND d.status = 'pending' \
+             ORDER BY d.id",
+            params![pack_id],
+        )
+        .await
+        .map_err(map_sql)?;
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next().await.map_err(map_sql)? {
+        ids.push(row.get(0).map_err(map_sql)?);
+    }
+    Ok(ids)
+}
+
+async fn linked_journal_line(db: &Db, version_id: i64) -> Result<String, DocError> {
+    let mut rows = db
+        .conn
+        .query(
+            "SELECT id FROM journal \
+             WHERE document_version_id = ?1 AND status = 'approved' \
+             ORDER BY id LIMIT 1",
+            params![version_id],
+        )
+        .await
+        .map_err(map_sql)?;
+    let Some(row) = rows.next().await.map_err(map_sql)? else {
+        return Ok("Linked journal: none.".to_string());
+    };
+    let id: i64 = row.get(0).map_err(map_sql)?;
+    Ok(format!("Linked journal: {}.", journal_display_id(id)))
+}
+
+async fn load_approval(db: &Db, id: i64) -> Result<Option<ApprovalView>, DocError> {
+    let mut rows = db
+        .conn
+        .query(
+            "SELECT version_id, original_sha256, stamped_body_sha256, signed_sha256, \
+                    approver_name, approver_user_id, auth_method, approved_at_utc \
+             FROM approval_event \
+             WHERE document_id = ?1 AND event_type = 'approve' \
+             ORDER BY seq DESC LIMIT 1",
+            params![id],
+        )
+        .await
+        .map_err(map_sql)?;
+    let Some(row) = rows.next().await.map_err(map_sql)? else {
+        return Ok(None);
+    };
+    let version_id: Option<i64> = row.get(0).map_err(map_sql)?;
+    let original_sha256: Option<String> = row.get(1).map_err(map_sql)?;
+    let stamped_body_sha256: Option<String> = row.get(2).map_err(map_sql)?;
+    let signed_sha256: Option<String> = row.get(3).map_err(map_sql)?;
+    let approved_at_utc: String = row.get(7).map_err(map_sql)?;
+    let (Some(version_id), Some(original_sha256), Some(stamped_body_sha256), Some(signed_sha256)) = (
+        version_id,
+        original_sha256,
+        stamped_body_sha256,
+        signed_sha256,
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some(ApprovalView {
+        version_id,
+        original_sha256,
+        stamped_body_sha256,
+        signed_sha256,
+        approver_name: row.get(4).map_err(map_sql)?,
+        approver_user_id: row.get(5).map_err(map_sql)?,
+        auth_method: row.get(6).map_err(map_sql)?,
+        approved_at_london: london_display(&approved_at_utc),
+        approved_at_utc,
+    }))
+}
+
+async fn find_hit(db: &Db, sha: &str) -> Result<Option<VerifyHit>, DocError> {
+    if let Some(hit) = signed_hit(db, sha).await? {
+        return Ok(Some(hit));
+    }
+    if let Some(hit) = hash_hit(
+        db,
+        sha,
+        "stamped",
+        "ae.stamped_body_sha256 = ?1 AND ae.event_type = 'approve'",
+    )
+    .await?
+    {
+        return Ok(Some(hit));
+    }
+    if let Some(hit) = hash_hit(
+        db,
+        sha,
+        "void",
+        "ae.void_copy_sha256 = ?1 AND ae.event_type = 'void'",
+    )
+    .await?
+    {
+        return Ok(Some(hit));
+    }
+    original_hit(db, sha).await
+}
+
+async fn signed_hit(db: &Db, sha: &str) -> Result<Option<VerifyHit>, DocError> {
+    let mut rows = db
+        .conn
+        .query(
+            "SELECT sf.kind, d.id, d.status, t.name, ae.approver_name, ae.approved_at_utc \
+             FROM signed_file sf \
+             JOIN document d ON d.id = sf.document_id \
+             JOIN document_version v ON v.id = sf.version_id \
+             JOIN document_type t ON t.id = v.type_id \
+             LEFT JOIN approval_event ae \
+               ON ae.document_id = d.id AND ae.version_id = sf.version_id AND ae.event_type = 'approve' \
+             WHERE sf.sha256 = ?1 \
+             ORDER BY sf.id LIMIT 1",
+            params![sha],
+        )
+        .await
+        .map_err(map_sql)?;
+    let Some(row) = rows.next().await.map_err(map_sql)? else {
+        return Ok(None);
+    };
+    let stored: String = row.get(0).map_err(map_sql)?;
+    let kind = if stored == "void" { "void" } else { "signed" };
+    Ok(Some(VerifyHit {
+        kind: kind.to_string(),
+        id: row.get(1).map_err(map_sql)?,
+        status: row.get(2).map_err(map_sql)?,
+        type_name: row.get(3).map_err(map_sql)?,
+        approver_name: row.get(4).map_err(map_sql)?,
+        approved_at_utc: row.get(5).map_err(map_sql)?,
+    }))
+}
+
+async fn hash_hit(
+    db: &Db,
+    sha: &str,
+    kind: &str,
+    predicate: &str,
+) -> Result<Option<VerifyHit>, DocError> {
+    let sql = format!(
+        "SELECT d.id, d.status, t.name, ae.approver_name, ae.approved_at_utc \
+         FROM approval_event ae \
+         JOIN document d ON d.id = ae.document_id \
+         JOIN document_version v ON v.id = ae.version_id \
+         JOIN document_type t ON t.id = v.type_id \
+         WHERE {predicate} \
+         ORDER BY ae.seq LIMIT 1"
+    );
+    let mut rows = db.conn.query(&sql, params![sha]).await.map_err(map_sql)?;
+    let Some(row) = rows.next().await.map_err(map_sql)? else {
+        return Ok(None);
+    };
+    Ok(Some(VerifyHit {
+        kind: kind.to_string(),
+        id: row.get(0).map_err(map_sql)?,
+        status: row.get(1).map_err(map_sql)?,
+        type_name: row.get(2).map_err(map_sql)?,
+        approver_name: row.get(3).map_err(map_sql)?,
+        approved_at_utc: row.get(4).map_err(map_sql)?,
+    }))
+}
+
+async fn original_hit(db: &Db, sha: &str) -> Result<Option<VerifyHit>, DocError> {
+    let mut rows = db
+        .conn
+        .query(
+            "SELECT d.id, d.status, t.name, ae.approver_name, ae.approved_at_utc \
+             FROM document_version v \
+             JOIN document d ON d.id = v.document_id \
+             JOIN document_type t ON t.id = v.type_id \
+             LEFT JOIN approval_event ae \
+               ON ae.document_id = d.id AND ae.version_id = v.id AND ae.event_type = 'approve' \
+             WHERE v.sha256 = ?1 \
+             ORDER BY d.id LIMIT 1",
+            params![sha],
+        )
+        .await
+        .map_err(map_sql)?;
+    let Some(row) = rows.next().await.map_err(map_sql)? else {
+        return Ok(None);
+    };
+    Ok(Some(VerifyHit {
+        kind: "original".to_string(),
+        id: row.get(0).map_err(map_sql)?,
+        status: row.get(1).map_err(map_sql)?,
+        type_name: row.get(2).map_err(map_sql)?,
+        approver_name: row.get(3).map_err(map_sql)?,
+        approved_at_utc: row.get(4).map_err(map_sql)?,
+    }))
+}
+
+fn ensure_approver(caller: &Caller) -> Result<(), DocError> {
+    if caller.user.role == Some(Role::Approver) {
+        Ok(())
+    } else {
+        Err(DocError::forbidden())
+    }
+}
+
+async fn require_step(db: &Db, caller: &Caller, code: &str) -> Result<access::StepUp, DocError> {
+    let code = code.trim();
+    if code.is_empty() || code.len() > 16 {
+        return Err(DocError::step_refused());
+    }
+    access::step_up(db, caller, code).await.map_err(step_err)
+}
+
+fn step_err(err: access::StepUpError) -> DocError {
+    match err {
+        access::StepUpError::NotApprover => DocError::forbidden(),
+        access::StepUpError::Refused => DocError::step_refused(),
+        access::StepUpError::Unavailable => DocError::internal(),
+    }
+}
+
+fn approver_display_name(username: &str) -> String {
+    if username.eq_ignore_ascii_case("john") {
+        "John Lancaster".to_string()
+    } else {
+        username.to_string()
+    }
+}
+
+fn stamp_line(name: &str, at: &str, display: &str) -> Result<String, DocError> {
+    let london = london_display(at).ok_or_else(DocError::internal)?;
+    Ok(format!("Approved by {name}, {london}, Doc {display}"))
+}
+
+fn normal_sha(value: &str) -> Result<String, DocError> {
+    let value = value.trim().to_ascii_lowercase();
+    if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Ok(value)
+    } else {
+        Err(DocError::conflict("the document changed"))
+    }
+}
+
 fn map_sql(err: impl std::fmt::Display) -> DocError {
     let msg = err.to_string();
     tracing::error!("document sql: {msg}");
@@ -1721,6 +2499,22 @@ trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n0\n%%EOF\n";
         assert_eq!(
             london_display("2026-07-01T12:00:00Z").as_deref(),
             Some("1 Jul 2026 13:00 BST")
+        );
+        assert_eq!(
+            london_display("2026-03-29T00:30:00Z").as_deref(),
+            Some("29 Mar 2026 00:30 GMT")
+        );
+        assert_eq!(
+            london_display("2026-03-29T01:00:00Z").as_deref(),
+            Some("29 Mar 2026 02:00 BST")
+        );
+        assert_eq!(
+            london_display("2026-10-25T00:30:00Z").as_deref(),
+            Some("25 Oct 2026 01:30 BST")
+        );
+        assert_eq!(
+            london_display("2026-10-25T01:00:00Z").as_deref(),
+            Some("25 Oct 2026 01:00 GMT")
         );
     }
 
@@ -1850,6 +2644,9 @@ trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n0\n%%EOF\n";
             "/api/documents/types",
             "/api/documents/packs",
             "/api/documents/1/links",
+            "/api/documents/verify",
+            "/api/documents/1/approve",
+            "/api/documents/packs/1/approve",
         ] {
             assert!(
                 !crate::middleware::read_only_refuses(0, Some(Role::Preparer), &Method::POST, path),
@@ -1870,9 +2667,17 @@ trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n0\n%%EOF\n";
             Some(Role::Preparer),
             "/api/documents/1/approve"
         ));
+        assert!(crate::access::preparer_refused_on_approve(
+            Some(Role::Preparer),
+            "/api/documents/packs/1/approve"
+        ));
         assert!(!crate::access::preparer_refused_on_approve(
             Some(Role::Approver),
             "/api/documents/1/approve"
+        ));
+        assert!(!crate::access::preparer_refused_on_approve(
+            Some(Role::Preparer),
+            "/api/documents/verify"
         ));
     }
 
@@ -2206,5 +3011,541 @@ trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n0\n%%EOF\n";
             .unwrap();
         let status: String = rows.next().await.unwrap().unwrap().get(0).unwrap();
         assert_eq!(status, "proposed");
+    }
+
+    fn sample(label: &'static str, rotate: i32, landscape: bool) -> Vec<u8> {
+        let (width, height) = if landscape {
+            (792.0, 612.0)
+        } else {
+            (612.0, 792.0)
+        };
+        crate::pdf_sign::sample_pdf(&[crate::pdf_sign::SamplePage {
+            width,
+            height,
+            rotate,
+            inherit_media_box: rotate == 90,
+            label,
+        }])
+        .unwrap()
+    }
+
+    fn three_pages() -> Vec<u8> {
+        crate::pdf_sign::sample_pdf(&[
+            crate::pdf_sign::SamplePage {
+                width: 612.0,
+                height: 792.0,
+                rotate: 0,
+                inherit_media_box: false,
+                label: "Synthetic test record portrait",
+            },
+            crate::pdf_sign::SamplePage {
+                width: 792.0,
+                height: 612.0,
+                rotate: 0,
+                inherit_media_box: false,
+                label: "Synthetic test record landscape",
+            },
+            crate::pdf_sign::SamplePage {
+                width: 612.0,
+                height: 792.0,
+                rotate: 90,
+                inherit_media_box: true,
+                label: "Synthetic test record rotated",
+            },
+        ])
+        .unwrap()
+    }
+
+    async fn enrol(db: &Db, id: i64, username: &str) -> String {
+        let secret = auth::fresh_totp_secret();
+        auth::save_totp_secret(db, id, &secret, &auth::new_recovery_codes(1))
+            .await
+            .unwrap();
+        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        auth::make_totp(&secret, username)
+            .unwrap()
+            .generate((now / 30) * 30)
+    }
+
+    async fn totp_step(db: &Db, id: i64) -> i64 {
+        let mut rows = db
+            .conn
+            .query(
+                "SELECT last_totp_step FROM users WHERE id = ?1",
+                params![id],
+            )
+            .await
+            .unwrap();
+        rows.next().await.unwrap().unwrap().get(0).unwrap()
+    }
+
+    async fn scalar(db: &Db, sql: &str) -> i64 {
+        let mut rows = db.conn.query(sql, ()).await.unwrap();
+        rows.next().await.unwrap().unwrap().get(0).unwrap()
+    }
+
+    fn err_of<T>(result: Result<T, DocError>) -> DocError {
+        match result {
+            Err(err) => err,
+            Ok(_) => panic!("expected an error"),
+        }
+    }
+
+    fn sha256sum(path: &std::path::Path) -> String {
+        let output = std::process::Command::new("sha256sum")
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_string()
+    }
+
+    fn upload_bytes(
+        type_id: i64,
+        name: &str,
+        bytes: Vec<u8>,
+        pack_id: Option<i64>,
+        pack_description: Option<String>,
+    ) -> UploadInput {
+        UploadInput {
+            filename: name.into(),
+            bytes,
+            type_id,
+            description: "Synthetic test record".into(),
+            document_date: "2026-12-16".into(),
+            dividend_pack_id: pack_id,
+            pack_description,
+            dividend_amount: None,
+            settlement_method: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn c4_approve_stamps_verifies_and_refuses_changes() {
+        let db = test_db().await;
+        let dir = temp_dir();
+        let preparer_user = user_with_role(&db, "finance-preparer", Some("preparer"), 0).await;
+        let john_user = user_with_role(&db, "john", Some("approver"), 1).await;
+        let ro = caller(user_with_role(&db, "finance-ro", None, 0).await);
+        let plain = caller(user_with_role(&db, "finance-categorise", None, 1).await);
+        let preparer = caller(preparer_user);
+        let approver = caller(john_user.clone());
+        let code = enrol(&db, john_user.id, "john").await;
+        let minutes = type_id(&db, "board_minutes").await;
+        let bytes = three_pages();
+        assert!(inspect_pdf(&bytes).is_ok());
+        let doc = upload(
+            &db,
+            &dir,
+            &preparer,
+            upload_bytes(minutes, "minute.pdf", bytes, None, None),
+        )
+        .await
+        .unwrap();
+        assert!(upload(
+            &db,
+            &dir,
+            &ro,
+            upload_bytes(minutes, "ro.pdf", three_pages(), None, None),
+        )
+        .await
+        .is_err());
+        assert!(verify_bytes(&db, &ro, b"synthetic").await.is_err());
+        assert!(verify_bytes(&db, &plain, b"synthetic").await.is_err());
+        let checked = verify_bytes(&db, &preparer, b"synthetic test record")
+            .await
+            .unwrap();
+        assert!(!checked.matched);
+        assert_eq!(checked.audit_chain, "ok");
+        let version = &doc.versions[0];
+        let refused = err_of(
+            approve_document(
+                &db,
+                &dir,
+                &preparer,
+                doc.id,
+                ApproveDocument {
+                    code: code.clone(),
+                    version_id: version.id,
+                    sha256: version.sha256.clone(),
+                },
+            )
+            .await,
+        );
+        assert_eq!(refused.status, StatusCode::FORBIDDEN);
+        assert_eq!(totp_step(&db, john_user.id).await, 0);
+        let wrong = err_of(
+            approve_document(
+                &db,
+                &dir,
+                &approver,
+                doc.id,
+                ApproveDocument {
+                    code: "000000".into(),
+                    version_id: version.id,
+                    sha256: version.sha256.clone(),
+                },
+            )
+            .await,
+        );
+        assert_eq!(wrong.message, "step-up refused");
+        assert_eq!(totp_step(&db, john_user.id).await, 0);
+        let raced = err_of(
+            approve_document(
+                &db,
+                &dir,
+                &approver,
+                doc.id,
+                ApproveDocument {
+                    code: code.clone(),
+                    version_id: version.id + 1,
+                    sha256: version.sha256.clone(),
+                },
+            )
+            .await,
+        );
+        assert_eq!(raced.message, "the document changed");
+        assert_eq!(totp_step(&db, john_user.id).await, 0);
+
+        let approved = approve_document(
+            &db,
+            &dir,
+            &approver,
+            doc.id,
+            ApproveDocument {
+                code: code.clone(),
+                version_id: version.id,
+                sha256: version.sha256.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(approved.status, "approved");
+        assert!(!approved.actions.approve);
+        let approval = approved.approval.as_ref().unwrap();
+        assert_eq!(approval.approver_name, "John Lancaster");
+        assert_eq!(approval.approver_user_id, john_user.id);
+        assert_eq!(
+            approval.auth_method,
+            "Tally session; one-time code re-entered at approval"
+        );
+        assert!(!approval.auth_method.contains(&code));
+        let original_path = dir.join(format!("{}.pdf", version.sha256));
+        let signed_path = dir.join(format!("{}.pdf", approval.signed_sha256));
+        assert_eq!(sha256sum(&original_path), version.sha256);
+        assert_eq!(sha256sum(&signed_path), approval.signed_sha256);
+        assert_eq!(approval.original_sha256, version.sha256);
+        let signed_bytes = std::fs::read(&signed_path).unwrap();
+        assert!(!signed_bytes
+            .windows(code.len())
+            .any(|window| window == code.as_bytes()));
+        assert!(!signed_bytes
+            .windows(64)
+            .any(|window| window == approval.signed_sha256.as_bytes()));
+        let pages = crate::pdf_sign::page_texts(&signed_bytes).unwrap();
+        assert!(pages.len() >= 4);
+        let stamp = format!(
+            "Approved by John Lancaster, {}, Doc {}",
+            approval.approved_at_london.as_deref().unwrap(),
+            approved.display_id
+        );
+        for page in &pages {
+            assert!(page.contains(&stamp), "{page}");
+        }
+        let certificate = pages.last().unwrap();
+        for item in [
+            "Approver: John Lancaster, Tally user ID",
+            "How he signed in: Tally session; one-time code re-entered at approval.",
+            "and UTC",
+            &approved.display_id,
+            "Board minutes",
+            "Synthetic test record",
+            "2026-12-16",
+            "version 1",
+            "Original file name: minute.pdf.",
+            "Uploaded by finance-preparer",
+            "SHA-256 of the original upload:",
+            &approval.original_sha256,
+            "SHA-256 of the stamped pages:",
+            &approval.stamped_body_sha256,
+            "Linked journal: none.",
+            "Check this file at Tally > Verify.",
+        ] {
+            assert!(certificate.contains(item), "{item}");
+        }
+        assert!(
+            approval
+                .approved_at_london
+                .as_deref()
+                .unwrap()
+                .ends_with("GMT")
+                || approval
+                    .approved_at_london
+                    .as_deref()
+                    .unwrap()
+                    .ends_with("BST")
+        );
+
+        let matched = verify_bytes(&db, &preparer, &signed_bytes).await.unwrap();
+        assert!(matched.matched);
+        assert_eq!(matched.kind.as_deref(), Some("signed"));
+        assert_eq!(
+            matched.display_id.as_deref(),
+            Some(approved.display_id.as_str())
+        );
+        assert!(!matched.voided);
+        let original = std::fs::read(&original_path).unwrap();
+        let as_original = verify_bytes(&db, &approver, &original).await.unwrap();
+        assert_eq!(as_original.kind.as_deref(), Some("original"));
+        let mut altered = signed_bytes.clone();
+        let index = altered.len() / 2;
+        altered[index] ^= 0xff;
+        let missed = verify_bytes(&db, &preparer, &altered).await.unwrap();
+        assert!(!missed.matched);
+        assert!(missed.message.is_none());
+
+        assert_eq!(
+            err_of(withdraw(&db, &preparer, doc.id).await).message,
+            "that document is not pending"
+        );
+        assert_eq!(
+            err_of(reject(&db, &approver, doc.id, "Synthetic test record").await).message,
+            "that document is not pending"
+        );
+        assert!(revise(
+            &db,
+            &dir,
+            &preparer,
+            doc.id,
+            ReviseInput {
+                filename: "minute.pdf".into(),
+                bytes: three_pages(),
+                type_id: None,
+                description: None,
+                document_date: None,
+                dividend_pack_id: None,
+                pack_description: None,
+                dividend_amount: None,
+                settlement_method: None,
+            },
+        )
+        .await
+        .is_err());
+        assert!(approve_document(
+            &db,
+            &dir,
+            &approver,
+            doc.id,
+            ApproveDocument {
+                code: code.clone(),
+                version_id: version.id,
+                sha256: version.sha256.clone(),
+            },
+        )
+        .await
+        .is_err());
+        let version_update = db
+            .conn
+            .execute(
+                "UPDATE document_version SET description = 'changed' WHERE document_id = ?1",
+                params![doc.id],
+            )
+            .await;
+        assert!(version_update.is_err());
+        let status_update = db
+            .conn
+            .execute(
+                "UPDATE document SET status = 'withdrawn' WHERE id = ?1",
+                params![doc.id],
+            )
+            .await;
+        assert!(status_update.is_err());
+        let other = upload(
+            &db,
+            &dir,
+            &preparer,
+            upload_bytes(
+                minutes,
+                "other.pdf",
+                sample("Synthetic test record other", 0, false),
+                None,
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(add_link(
+            &db,
+            &preparer,
+            doc.id,
+            NewLink {
+                to_document_id: Some(other.id),
+                to_journal_id: None,
+            },
+        )
+        .await
+        .is_ok());
+        let mut rows = db
+            .conn
+            .query(
+                "SELECT auth_method, approver_name, COALESCE(reason, '') FROM approval_event",
+                (),
+            )
+            .await
+            .unwrap();
+        while let Some(row) = rows.next().await.unwrap() {
+            let auth_method: String = row.get(0).unwrap();
+            let name: String = row.get(1).unwrap();
+            let reason: String = row.get(2).unwrap();
+            assert!(!auth_method.contains(&code));
+            assert!(!name.contains(&code));
+            assert!(!reason.contains(&code));
+        }
+        assert!(audit_chain::check(&db.conn).await.unwrap().intact());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn c4_one_code_approves_a_pack_and_one_failure_approves_nothing() {
+        let db = test_db().await;
+        let dir = temp_dir();
+        let preparer = caller(user_with_role(&db, "finance-preparer", Some("preparer"), 0).await);
+        let john_user = user_with_role(&db, "john", Some("approver"), 1).await;
+        let approver = caller(john_user.clone());
+        let code = enrol(&db, john_user.id, "john").await;
+        let minutes = type_id(&db, "board_minutes").await;
+        let first = upload(
+            &db,
+            &dir,
+            &preparer,
+            upload_bytes(
+                minutes,
+                "one.pdf",
+                sample("Synthetic test record one", 0, false),
+                None,
+                Some("Synthetic test record".into()),
+            ),
+        )
+        .await
+        .unwrap();
+        let pack_id = first.versions[0].dividend_pack_id.unwrap();
+        let second = upload(
+            &db,
+            &dir,
+            &preparer,
+            upload_bytes(
+                minutes,
+                "two.pdf",
+                sample("Synthetic test record two", 0, true),
+                Some(pack_id),
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        let third = upload(
+            &db,
+            &dir,
+            &preparer,
+            upload_bytes(
+                minutes,
+                "three.pdf",
+                sample("Synthetic test record three", 180, false),
+                Some(pack_id),
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        let docs = [&first, &second, &third];
+        let members = docs
+            .iter()
+            .map(|doc| PackMember {
+                id: doc.id,
+                version_id: doc.versions[0].id,
+                sha256: doc.versions[0].sha256.clone(),
+            })
+            .collect();
+        let third_path = dir.join(format!("{}.pdf", third.versions[0].sha256));
+        let original = std::fs::read(&third_path).unwrap();
+        let mut broken = original.clone();
+        broken[40] ^= 0x01;
+        std::fs::write(&third_path, &broken).unwrap();
+        let failed = err_of(
+            approve_pack(
+                &db,
+                &dir,
+                &approver,
+                pack_id,
+                ApprovePack {
+                    code: code.clone(),
+                    documents: members,
+                },
+            )
+            .await,
+        );
+        assert_eq!(failed.message, "the file does not match");
+        assert_eq!(totp_step(&db, john_user.id).await, 0);
+        assert_eq!(scalar(&db, "SELECT COUNT(*) FROM approval_event").await, 0);
+        for doc in docs {
+            let current = get_document(&db, &approver, doc.id).await.unwrap();
+            assert_eq!(current.status, "pending");
+        }
+        std::fs::write(&third_path, &original).unwrap();
+        let members = docs
+            .iter()
+            .map(|doc| PackMember {
+                id: doc.id,
+                version_id: doc.versions[0].id,
+                sha256: doc.versions[0].sha256.clone(),
+            })
+            .collect();
+        let approved = approve_pack(
+            &db,
+            &dir,
+            &approver,
+            pack_id,
+            ApprovePack {
+                code,
+                documents: members,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(approved.len(), 3);
+        assert!(approved.iter().all(|doc| doc.status == "approved"));
+        assert_eq!(
+            scalar(
+                &db,
+                "SELECT COUNT(*) FROM approval_event WHERE event_type = 'approve'"
+            )
+            .await,
+            3
+        );
+        assert_eq!(
+            scalar(
+                &db,
+                "SELECT COUNT(*) FROM audit_event WHERE event_type = 'pack_approved'"
+            )
+            .await,
+            1
+        );
+        assert!(totp_step(&db, john_user.id).await > 0);
+        for doc in &approved {
+            let approval = doc.approval.as_ref().unwrap();
+            let path = dir.join(format!("{}.pdf", approval.signed_sha256));
+            assert_eq!(sha256sum(&path), approval.signed_sha256);
+            let pages = crate::pdf_sign::page_texts(&std::fs::read(&path).unwrap()).unwrap();
+            assert!(pages
+                .iter()
+                .all(|page| page.contains("Approved by John Lancaster")));
+        }
+        assert!(audit_chain::check(&db.conn).await.unwrap().intact());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

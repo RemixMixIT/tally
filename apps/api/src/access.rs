@@ -280,6 +280,8 @@ mod tests {
             "/api/journals/3/approve",
             "/journals/step-up",
             "/api/documents/step-up",
+            "/api/documents/verify",
+            "/api/documents/packs/1/approve",
         ];
         for path in paths {
             assert!(!gate(true, None, &get, path), "no role {path}");
@@ -315,6 +317,8 @@ mod tests {
             "/api/journals/3/approve",
             "/journals/4/void-approve",
             "/api/documents/step-up",
+            "/api/documents/verify",
+            "/api/documents/packs/1/approve",
         ] {
             assert!(passes_read_only_gate(preparer, path), "preparer {path}");
             assert!(passes_read_only_gate(approver, path), "approver {path}");
@@ -359,6 +363,8 @@ mod tests {
             "/api/journals/2/withdraw",
             "/api/documents/step-up",
             "/api/journals/step-up",
+            "/api/documents/verify",
+            "/api/documents/1/signed",
         ] {
             assert!(!preparer_refused_on_approve(preparer, path), "{path}");
         }
