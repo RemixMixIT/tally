@@ -116,6 +116,7 @@ function Dashboard() {
       api.get<{
         documents_waiting: number;
         journals_waiting: number;
+        filing_failed: number;
         can_open: boolean;
       }>("/api/documents/waiting-count"),
   });
@@ -265,6 +266,16 @@ function Dashboard() {
                 {waiting.data.journals_waiting}
               </p>
             </div>
+            {waiting.data.can_open && waiting.data.filing_failed > 0 && (
+              <div>
+                <p className="text-[10px] uppercase tracking-widest text-mid mb-1">
+                  Filing check failed
+                </p>
+                <p className="font-extrabold text-3xl mono">
+                  {waiting.data.filing_failed}
+                </p>
+              </div>
+            )}
           </div>
           {waiting.data.can_open && (
             <div className="flex flex-wrap gap-3">

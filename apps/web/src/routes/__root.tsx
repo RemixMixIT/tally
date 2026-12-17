@@ -54,6 +54,7 @@ function RootLayout() {
     queryFn: () =>
       api.get<{
         documents_waiting: number;
+        filing_failed: number;
         journals_waiting: number;
         can_open: boolean;
       }>("/api/documents/waiting-count"),
@@ -127,6 +128,7 @@ function RootLayout() {
               {waiting.data.documents_waiting > 0
                 ? ` (${waiting.data.documents_waiting})`
                 : ""}
+              {waiting.data.filing_failed > 0 ? " · Filing check failed" : ""}
             </NavItem>
           )}
           {waiting.data?.can_open && (

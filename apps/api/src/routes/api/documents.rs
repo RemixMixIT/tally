@@ -1,6 +1,7 @@
 //! Document routes. C1 decides who may call them. Approve is approver-only
 //! and asks for the one-time code. Verify is open to preparer and approver.
-//! A preparer is refused on approve. Filing and void are later jobs.
+//! A preparer is refused on approve. Retry filing and re-check are open to
+//! preparer and approver. Void is a later job.
 
 use crate::access::{self, Caller};
 use crate::doc_store::{self, DocError, NewLink, NewPack, NewType, ReviseInput, UploadInput};
@@ -24,6 +25,8 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/verify", axum::routing::post(verify))
         .route("/", get(list_documents).post(upload))
         .route("/{id}/approve", axum::routing::post(approve_one))
+        .route("/{id}/filing/retry", axum::routing::post(retry_filing))
+        .route("/{id}/filing/recheck", axum::routing::post(recheck_filing))
         .route("/{id}/signed", get(file_signed))
         .route("/{id}/file/{version_id}", get(file_version))
         .route("/{id}/file", get(file_current))
@@ -46,9 +49,13 @@ async fn waiting_count(
     Extension(caller): Extension<Caller>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let (documents, journals) = access::waiting_counts(&state.db).await.map_err(internal)?;
+    let filing_failed = crate::filing::failed_count(&state.db)
+        .await
+        .map_err(fail)?;
     Ok(Json(json!({
         "documents_waiting": documents,
         "journals_waiting": journals,
+        "filing_failed": filing_failed,
         "can_open": doc_store::can_open(caller.user.role),
     })))
 }
@@ -211,6 +218,28 @@ async fn approve_pack(
             .await
             .map_err(fail)?;
     Ok(Json(json!({ "documents": documents })))
+}
+
+async fn retry_filing(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<i64>,
+) -> Result<Json<doc_store::DocumentDetail>, (StatusCode, String)> {
+    doc_store::retry_filing(&state.db, &doc_store::documents_dir(), &caller, id)
+        .await
+        .map(Json)
+        .map_err(fail)
+}
+
+async fn recheck_filing(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<i64>,
+) -> Result<Json<doc_store::DocumentDetail>, (StatusCode, String)> {
+    doc_store::recheck_filing(&state.db, &doc_store::documents_dir(), &caller, id)
+        .await
+        .map(Json)
+        .map_err(fail)
 }
 
 async fn verify(

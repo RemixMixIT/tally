@@ -46,31 +46,31 @@ pub struct DocError {
 }
 
 impl DocError {
-    fn bad(message: &'static str) -> Self {
+    pub(crate) fn bad(message: &'static str) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
             message,
         }
     }
-    fn forbidden() -> Self {
+    pub(crate) fn forbidden() -> Self {
         Self {
             status: StatusCode::FORBIDDEN,
             message: "forbidden",
         }
     }
-    fn not_found() -> Self {
+    pub(crate) fn not_found() -> Self {
         Self {
             status: StatusCode::NOT_FOUND,
             message: "not found",
         }
     }
-    fn conflict(message: &'static str) -> Self {
+    pub(crate) fn conflict(message: &'static str) -> Self {
         Self {
             status: StatusCode::CONFLICT,
             message,
         }
     }
-    fn internal() -> Self {
+    pub(crate) fn internal() -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: "internal error",
@@ -232,6 +232,8 @@ pub struct Summary {
     pub sha256: Option<String>,
     pub version_id: Option<i64>,
     pub dividend_pack_id: Option<i64>,
+    pub filing_status: Option<String>,
+    pub filing_flag: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -246,6 +248,8 @@ pub struct DocumentDetail {
     pub links: Vec<LinkJson>,
     pub rejection: Option<RejectionJson>,
     pub approval: Option<ApprovalView>,
+    pub filing_status: Option<String>,
+    pub filing_flag: Option<String>,
     pub actions: Actions,
 }
 
@@ -348,6 +352,8 @@ pub struct Actions {
     pub revise: bool,
     pub link: bool,
     pub approve: bool,
+    pub retry_filing: bool,
+    pub recheck: bool,
 }
 
 pub struct StoredFile {
@@ -367,7 +373,9 @@ pub async fn list_documents(
         }
     }
     let sql = "SELECT d.id, d.status, t.name, v.description, v.original_filename, \
-               v.document_date, u.username, v.uploaded_at, v.sha256, v.id, v.dividend_pack_id \
+               v.document_date, u.username, v.uploaded_at, v.sha256, v.id, v.dividend_pack_id, \
+               (SELECT j.state FROM filing_job j WHERE j.document_id = d.id \
+                ORDER BY j.id DESC LIMIT 1) \
                FROM document d \
                LEFT JOIN document_version v ON v.id = d.current_version_id \
                LEFT JOIN document_type t ON t.id = v.type_id \
@@ -388,6 +396,7 @@ pub async fn list_documents(
         let sha256: Option<String> = row.get(8).map_err(map_sql)?;
         let version_id: Option<i64> = row.get(9).map_err(map_sql)?;
         let dividend_pack_id: Option<i64> = row.get(10).map_err(map_sql)?;
+        let filing_status: Option<String> = row.get(11).map_err(map_sql)?;
         out.push(Summary {
             id,
             display_id: display_id(id),
@@ -402,6 +411,8 @@ pub async fn list_documents(
             sha256,
             version_id,
             dividend_pack_id,
+            filing_flag: crate::filing::flag_for(filing_status.as_deref()),
+            filing_status,
         });
     }
     Ok(out)
@@ -1225,12 +1236,15 @@ async fn load(db: &Db, caller: &Caller, id: i64) -> Result<DocumentDetail, DocEr
     let versions = load_versions(db, id).await?;
     let current = versions.iter().find(|v| Some(v.id) == current_version_id);
     let uploaded_by_id = current_uploaded_by(db, current_version_id).await?;
+    let filing = crate::filing::view(&db.conn, id, &status).await?;
     let actions = Actions {
         withdraw: status == "pending" && may_withdraw(caller, uploaded_by_id),
         reject: status == "pending" && caller.user.role == Some(Role::Approver),
         revise: status == "revision_needed" && uploaded_by_id == Some(caller.user.id),
         link: true,
         approve: status == "pending" && caller.user.role == Some(Role::Approver),
+        retry_filing: filing.retry,
+        recheck: filing.recheck,
     };
     let _ = current;
     Ok(DocumentDetail {
@@ -1244,6 +1258,8 @@ async fn load(db: &Db, caller: &Caller, id: i64) -> Result<DocumentDetail, DocEr
         links: load_links(db, id).await?,
         rejection: load_rejection(db, &display_id(id)).await?,
         approval: load_approval(db, id).await?,
+        filing_flag: filing.flag,
+        filing_status: filing.status,
         actions,
     })
 }
@@ -1723,7 +1739,7 @@ pub async fn approve_document(
         vec![prepare_one(db, caller, id, &input.sha256, input.version_id, None, &at).await?];
     let step = require_step(db, caller, &input.code).await?;
     write_signed(files_dir, &mut prepared).await?;
-    store_approvals(db, caller, prepared, &step, &at, None).await?;
+    store_approvals(db, files_dir, caller, prepared, &step, &at, None).await?;
     load(db, caller, id).await
 }
 
@@ -1765,7 +1781,7 @@ pub async fn approve_pack(
     let step = require_step(db, caller, &input.code).await?;
     let ids: Vec<i64> = prepared.iter().map(|item| item.source.id).collect();
     write_signed(files_dir, &mut prepared).await?;
-    store_approvals(db, caller, prepared, &step, &at, Some(pack_id)).await?;
+    store_approvals(db, files_dir, caller, prepared, &step, &at, Some(pack_id)).await?;
     let mut details = Vec::with_capacity(ids.len());
     for id in ids {
         details.push(load(db, caller, id).await?);
@@ -1989,8 +2005,31 @@ async fn write_signed(dir: &Path, prepared: &mut [PreparedApproval]) -> Result<(
     Ok(())
 }
 
+pub async fn retry_filing(
+    db: &Db,
+    files_dir: &Path,
+    caller: &Caller,
+    id: i64,
+) -> Result<DocumentDetail, DocError> {
+    ensure_role(caller)?;
+    crate::filing::retry(db, files_dir, caller, id).await?;
+    load(db, caller, id).await
+}
+
+pub async fn recheck_filing(
+    db: &Db,
+    files_dir: &Path,
+    caller: &Caller,
+    id: i64,
+) -> Result<DocumentDetail, DocError> {
+    ensure_role(caller)?;
+    crate::filing::recheck(db, files_dir, caller, id).await?;
+    load(db, caller, id).await
+}
+
 async fn store_approvals(
     db: &Db,
+    files_dir: &Path,
     caller: &Caller,
     prepared: Vec<PreparedApproval>,
     step: &access::StepUp,
@@ -2000,6 +2039,7 @@ async fn store_approvals(
     begin(&db.conn).await?;
     let result = async {
         let mut names = Vec::new();
+        let mut job_ids = Vec::new();
         for item in &prepared {
             recheck(&db.conn, item).await?;
             let changed = db
@@ -2066,6 +2106,7 @@ async fn store_approvals(
             )
             .await?;
             names.push(name);
+            job_ids.push(crate::filing::insert_approval_job(&db.conn, item.source.id, at).await?);
         }
         if let Some(pack_id) = pack_id {
             write_event(
@@ -2079,11 +2120,20 @@ async fn store_approvals(
             )
             .await?;
         }
-        Ok(())
+        Ok(job_ids)
     }
     .await;
     match result {
-        Ok(()) => commit(&db.conn).await,
+        Ok(job_ids) => {
+            commit(&db.conn).await?;
+            let root = crate::filing::data_root_from_files(files_dir);
+            for job_id in job_ids {
+                if let Err(err) = crate::filing::write_manifest(db, &root, job_id).await {
+                    tracing::error!("filing manifest {job_id}: {}", err.message);
+                }
+            }
+            Ok(())
+        }
         Err(err) => {
             rollback(&db.conn).await;
             Err(err)

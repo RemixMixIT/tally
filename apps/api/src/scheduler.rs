@@ -162,6 +162,16 @@ pub async fn start_scheduler(state: Arc<AppState>) -> Result<JobScheduler> {
     })?;
     sched.add(chain_job).await?;
 
+    // Filing results land in the outbox. Read them within a minute.
+    let state_clone = state.clone();
+    let filing_job = Job::new_async("0 * * * * *", move |_uuid, _l| {
+        let state = state_clone.clone();
+        Box::pin(async move {
+            crate::filing::poll(&state.db).await;
+        })
+    })?;
+    sched.add(filing_job).await?;
+
     sched.start().await?;
     info!(cron = %cron_expr, "scheduler started");
 
@@ -183,6 +193,7 @@ pub async fn start_scheduler(state: Arc<AppState>) -> Result<JobScheduler> {
         if let Err(e) = startup_state.db.link_arrived_account_expenses().await {
             error!("startup pending receipt match failed: {e:#}");
         }
+        crate::filing::poll(&startup_state.db).await;
     });
     Ok(sched)
 }

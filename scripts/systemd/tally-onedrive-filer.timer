@@ -1,0 +1,11 @@
+[Unit]
+Description=Tally OneDrive filer safety net
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=5min
+AccuracySec=30s
+Unit=tally-onedrive-filer.service
+
+[Install]
+WantedBy=timers.target

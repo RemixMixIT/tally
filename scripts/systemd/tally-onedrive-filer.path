@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch the Tally filing outbox
+
+[Path]
+PathExistsGlob=/var/lib/docker/volumes/tally_tally-data/_data/filing-outbox/*/manifest.json
+Unit=tally-onedrive-filer.service
+
+[Install]
+WantedBy=multi-user.target

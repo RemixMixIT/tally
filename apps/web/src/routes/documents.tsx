@@ -35,6 +35,8 @@ interface Summary {
   sha256: string | null;
   version_id: number | null;
   dividend_pack_id: number | null;
+  filing_status: string | null;
+  filing_flag: string | null;
 }
 
 const SETTLEMENTS = [
@@ -260,7 +262,12 @@ function DocumentsPage() {
                   {doc.uploaded_by}
                   {doc.uploaded_at_london ? ` · ${doc.uploaded_at_london}` : ""}
                 </td>
-                <td className="p-3">{doc.status.replaceAll("_", " ")}</td>
+                <td className="p-3">
+                  {doc.status.replaceAll("_", " ")}
+                  {doc.filing_flag && (
+                    <span className="block text-danger">{doc.filing_flag}</span>
+                  )}
+                </td>
               </tr>
             ))}
             {documents.data?.documents.length === 0 && (

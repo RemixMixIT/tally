@@ -1,0 +1,300 @@
+#!/usr/bin/env python3
+"""File Tally's outbox to Personal OneDrive.
+
+Reads `<data>/filing-outbox/<job-id>/manifest.json`, copies each file with
+`rclone copyto --immutable`, then downloads it back and checks SHA-256.
+OneDrive Personal reports QuickXorHash, so the check is the downloaded bytes.
+Three attempts: immediately, then 1 minute later, then 5 minutes after that.
+Set TALLY_FILING_RETRY_SECONDS to override (tests use 0,0,0). The design's
+suggested 15-minute spacing is covered by the 5-minute timer if this process
+stops before the third attempt; attempt-state.json keeps the count.
+
+A file that is already there with the same SHA-256 counts as filed. A
+different file is not overwritten. The copy uses the name with
+` (Doc D-000123)` added before `.pdf` when that name is free. If that name
+is also a different file, the job fails with "name already taken".
+
+The script refuses to copy to `onedrive:` unless that remote's drive_type is
+personal. It does not print the rclone config.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+DEFAULT_ROOT = "/var/lib/docker/volumes/tally_tally-data/_data"
+DEFAULT_REMOTE = "onedrive:"
+DEFAULT_DELAYS = (0, 60, 300)
+
+
+class TransportError(Exception):
+    pass
+
+
+class RcloneTransport:
+    def exists(self, remote: str) -> bool:
+        result = subprocess.run(
+            ["rclone", "lsf", remote],
+            capture_output=True,
+            text=True,
+        )
+        return result.returncode == 0 and bool(result.stdout.strip())
+
+    def download(self, remote: str) -> bytes:
+        handle = tempfile.NamedTemporaryFile(delete=False)
+        handle.close()
+        dest = handle.name
+        try:
+            result = subprocess.run(
+                ["rclone", "copyto", remote, dest],
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode != 0:
+                raise TransportError(result.stderr.strip() or "download failed")
+            return Path(dest).read_bytes()
+        finally:
+            try:
+                os.unlink(dest)
+            except FileNotFoundError:
+                pass
+
+    def copyto_immutable(self, local: Path, remote: str) -> None:
+        result = subprocess.run(
+            ["rclone", "copyto", "--immutable", str(local), remote],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            raise TransportError(result.stderr.strip() or "copy failed")
+
+
+def remote_is_personal(config: dict, remote: str) -> bool:
+    name = remote.split(":", 1)[0]
+    info = config.get(name) or {}
+    return info.get("type") == "onedrive" and info.get("drive_type") == "personal"
+
+
+def confirm_personal(remote: str) -> bool:
+    if not remote.startswith("onedrive"):
+        return True
+    try:
+        raw = subprocess.check_output(["rclone", "config", "dump"], text=True)
+        config = json.loads(raw)
+    except (OSError, subprocess.CalledProcessError, json.JSONDecodeError):
+        return False
+    return remote_is_personal(config, remote)
+
+
+def retry_delays() -> list[int]:
+    raw = os.environ.get("TALLY_FILING_RETRY_SECONDS", "")
+    if not raw.strip():
+        return list(DEFAULT_DELAYS)
+    parts = []
+    for item in raw.split(","):
+        item = item.strip()
+        if item:
+            parts.append(max(0, int(item)))
+    while len(parts) < 3:
+        parts.append(0)
+    return parts[:3]
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def with_doc_suffix(name: str, display_id: str) -> str:
+    extra = f" (Doc {display_id})"
+    if name.endswith(".pdf"):
+        return name[: -len(".pdf")] + extra + ".pdf"
+    return name + extra
+
+
+def join_remote(remote_root: str, folder: str, name: str) -> str:
+    folder = folder.strip("/")
+    if remote_root.endswith(":"):
+        return f"{remote_root}{folder}/{name}"
+    return str(Path(remote_root) / folder / name)
+
+
+def suffix_remote(remote: str, display_id: str) -> str:
+    if remote.endswith(":"):
+        return remote
+    folder, name = remote.rsplit("/", 1)
+    return f"{folder}/{with_doc_suffix(name, display_id)}"
+
+
+def utcnow() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def attempt_row(attempt: int, result: str, observed: str | None, error: str | None, when: str) -> dict:
+    return {
+        "attempt": attempt,
+        "result": result,
+        "observed_sha256": observed,
+        "error": error,
+        "at_utc": when,
+    }
+
+
+def safe_rel(rel: str) -> bool:
+    parts = Path(rel).parts
+    return bool(parts) and ".." not in parts and not Path(rel).is_absolute()
+
+
+def file_one(root: Path, remote_root: str, manifest: dict, item: dict, transport, state: dict) -> dict:
+    when = utcnow()
+    rel = item.get("rel_path") or ""
+    if not safe_rel(rel):
+        return attempt_row(0, "failed", None, "stored file path was refused", when)
+    local = root / rel
+    expected = (item.get("sha256") or "").lower()
+    if not local.is_file():
+        return attempt_row(0, "failed", None, "stored file is missing", when)
+    if sha256_file(local) != expected:
+        return attempt_row(0, "failed", None, "stored file does not match", when)
+    remote = join_remote(remote_root, manifest["target_folder"], item["name"])
+    allow_copy = manifest.get("kind") != "recheck"
+    return place(remote, local, expected, manifest.get("display_id") or "", transport, state, allow_copy, when)
+
+
+def place(remote, local, expected, display_id, transport, state, allow_copy, when) -> dict:
+    if transport.exists(remote):
+        try:
+            got = sha256_bytes(transport.download(remote))
+        except TransportError as exc:
+            return attempt_row(0, "failed", None, str(exc) or "download failed", when)
+        if got == expected:
+            return attempt_row(0, "already_filed", got, None, when)
+        if remote in state["copied"]:
+            return attempt_row(0, "mismatch", got, "download-back hash did not match", when)
+        suffixed = suffix_remote(remote, display_id)
+        return place_suffixed(suffixed, local, expected, transport, state, allow_copy, when, got)
+    if not allow_copy:
+        return attempt_row(0, "failed", None, "filed file is missing", when)
+    return copy_new(remote, local, expected, transport, state, when)
+
+
+def place_suffixed(remote, local, expected, transport, state, allow_copy, when, original_hash) -> dict:
+    if transport.exists(remote):
+        try:
+            got = sha256_bytes(transport.download(remote))
+        except TransportError as exc:
+            return attempt_row(0, "failed", None, str(exc) or "download failed", when)
+        if got == expected:
+            return attempt_row(0, "already_filed", got, None, when)
+        return attempt_row(0, "name_already_taken", got, "name already taken", when)
+    if not allow_copy:
+        return attempt_row(0, "name_already_taken", original_hash, "name already taken", when)
+    return copy_new(remote, local, expected, transport, state, when)
+
+
+def copy_new(remote, local, expected, transport, state, when) -> dict:
+    try:
+        transport.copyto_immutable(local, remote)
+    except TransportError as exc:
+        return attempt_row(0, "failed", None, str(exc) or "copy failed", when)
+    state["copied"].append(remote)
+    try:
+        got = sha256_bytes(transport.download(remote))
+    except TransportError as exc:
+        return attempt_row(0, "failed", None, str(exc) or "download failed", when)
+    if got != expected:
+        return attempt_row(0, "mismatch", got, "download-back hash did not match", when)
+    return attempt_row(0, "filed", got, None, when)
+
+
+def all_done(files: list, state: dict) -> bool:
+    return all(item["name"] in state["done"] for item in files)
+
+
+def process_job(root: Path, job_dir: Path, transport, delays: list[int], sleeper, remote_root: str) -> None:
+    manifest_path = job_dir / "manifest.json"
+    result_path = job_dir / "result.json"
+    if not manifest_path.is_file() or result_path.is_file():
+        return
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    state_path = job_dir / "attempt-state.json"
+    if state_path.is_file():
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    else:
+        state = {"count": 0, "done": {}, "attempts": [], "copied": []}
+    files = manifest.get("files") or []
+    max_attempts = int(manifest.get("max_attempts") or 3)
+    bad = bool(manifest.get("test_only_bad_target"))
+    while state["count"] < max_attempts and not all_done(files, state):
+        index = state["count"]
+        delay = delays[index] if index < len(delays) else 0
+        if delay:
+            sleeper(delay)
+        state["count"] += 1
+        when = utcnow()
+        if bad:
+            for _item in files:
+                state["attempts"].append(
+                    attempt_row(state["count"], "failed", None, "test-only bad target", when)
+                )
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+            continue
+        for item in files:
+            if item["name"] in state["done"]:
+                continue
+            row = file_one(root, remote_root, manifest, item, transport, state)
+            row["attempt"] = state["count"]
+            state["attempts"].append(row)
+            if row["result"] in ("filed", "already_filed"):
+                state["done"][item["name"]] = row["observed_sha256"]
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+    outcome = "filed" if files and all_done(files, state) else "failed"
+    body = {
+        "job_id": manifest["job_id"],
+        "state": outcome,
+        "attempts": state["attempts"],
+    }
+    tmp = job_dir / "result.json.part"
+    tmp.write_text(json.dumps(body), encoding="utf-8")
+    tmp.replace(result_path)
+
+
+def process_root(root: Path, transport, delays: list[int], sleeper, remote_root: str) -> int:
+    outbox = root / "filing-outbox"
+    if not outbox.is_dir():
+        return 0
+    count = 0
+    for job_dir in sorted(path for path in outbox.iterdir() if path.is_dir()):
+        if (job_dir / "manifest.json").is_file() and not (job_dir / "result.json").is_file():
+            process_job(root, job_dir, transport, delays, sleeper, remote_root)
+            count += 1
+    return count
+
+
+def main() -> int:
+    remote = os.environ.get("TALLY_FILING_REMOTE", DEFAULT_REMOTE)
+    if not confirm_personal(remote):
+        print("refused: onedrive: is not Personal OneDrive", file=sys.stderr)
+        return 1
+    root = Path(os.environ.get("TALLY_FILING_ROOT", DEFAULT_ROOT))
+    process_root(root, RcloneTransport(), retry_delays(), time.sleep, remote)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

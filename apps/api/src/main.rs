@@ -17,6 +17,7 @@ mod crypto;
 mod db;
 mod director;
 mod doc_store;
+mod filing;
 mod pdf_sign;
 mod expenditure;
 mod finance;

@@ -1,0 +1,13 @@
+[Unit]
+Description=Tally OneDrive filer
+After=docker.service
+
+[Service]
+Type=oneshot
+User=john
+Group=john
+Environment=TALLY_FILING_ROOT=/var/lib/docker/volumes/tally_tally-data/_data
+Environment=TALLY_FILING_REMOTE=onedrive:
+Environment=TALLY_FILING_RETRY_SECONDS=0,60,300
+ExecStart=/home/john/apps/tally/scripts/tally-onedrive-filer
+Nice=10

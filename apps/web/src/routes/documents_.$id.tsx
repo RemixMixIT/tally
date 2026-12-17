@@ -52,7 +52,17 @@ interface Detail {
     approved_at_utc: string;
     approved_at_london: string | null;
   } | null;
-  actions: { withdraw: boolean; reject: boolean; revise: boolean; link: boolean; approve: boolean };
+  filing_status: string | null;
+  filing_flag: string | null;
+  actions: {
+    withdraw: boolean;
+    reject: boolean;
+    revise: boolean;
+    link: boolean;
+    approve: boolean;
+    retry_filing: boolean;
+    recheck: boolean;
+  };
 }
 
 interface Summary {
@@ -128,6 +138,16 @@ function DocumentDetailPage() {
       setCode("");
       refresh();
     },
+    onError: (err: ApiError) => setError(err.message),
+  });
+  const retryFiling = useMutation({
+    mutationFn: () => api.post(`/api/documents/${id}/filing/retry`),
+    onSuccess: refresh,
+    onError: (err: ApiError) => setError(err.message),
+  });
+  const recheckFiling = useMutation({
+    mutationFn: () => api.post(`/api/documents/${id}/filing/recheck`),
+    onSuccess: refresh,
     onError: (err: ApiError) => setError(err.message),
   });
   const revise = useMutation({
@@ -209,6 +229,13 @@ function DocumentDetailPage() {
             className="w-full h-[480px] mt-3 border border-thin"
             src={doc.approval ? `/api/documents/${doc.id}/signed?view=1` : `/api/documents/${doc.id}/file?view=1`}
           />
+        </section>
+      )}
+
+      {doc.filing_flag && (
+        <section className="card p-5">
+          <p className="text-danger font-semibold">{doc.filing_flag}</p>
+          <p className="text-sm text-mid mt-1">The approval still stands.</p>
         </section>
       )}
 
@@ -346,6 +373,16 @@ function DocumentDetailPage() {
               Approve
             </button>
           </form>
+        )}
+        {doc.actions.retry_filing && (
+          <button className="btn-primary text-sm" onClick={() => retryFiling.mutate()}>
+            Retry filing
+          </button>
+        )}
+        {doc.actions.recheck && (
+          <button className="btn-ghost text-sm" onClick={() => recheckFiling.mutate()}>
+            Re-check OneDrive
+          </button>
         )}
         {doc.actions.revise && (
           <form
