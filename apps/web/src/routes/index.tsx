@@ -9,6 +9,8 @@ import { holdingCostGbp } from "@/lib/finance";
 import { headlineCount, STALE_LIST_ROUTE, type StaleHoldingsSummary } from "@/lib/staleHoldings";
 import { transferCategoryIds } from "@/lib/categories";
 import type { RegisterHoldingGroup } from "@/types/api";
+import { NetWorthCard } from "@/components/NetWorthCard";
+import { SafeToSpend } from "@/components/SafeToSpend";
 import {
   chartColors,
   chartAxisProps,
@@ -294,6 +296,9 @@ function Dashboard() {
 
       {/* Bento grid: 12 cols, varying spans */}
       <div className="grid grid-cols-12 auto-rows-[minmax(0,auto)] gap-4 fade-in-1">
+        {/* Safe to spend — forward-looking runway to payday, with a "can I afford this?" check */}
+        <SafeToSpend />
+
         {/* Portfolio value — tall hero tile */}
         <section className="card p-7 col-span-12 lg:col-span-5 row-span-2 flex flex-col">
           <div className="flex items-start justify-between mb-3">
@@ -336,6 +341,9 @@ function Dashboard() {
             )}
           </div>
         </section>
+
+        {/* Net worth tile */}
+        <NetWorthCard />
 
         {/* Spend tile */}
         <section className="card p-7 col-span-12 sm:col-span-6 lg:col-span-4">

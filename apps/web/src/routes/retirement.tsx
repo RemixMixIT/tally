@@ -45,8 +45,8 @@ function pathTick(date: string): string {
   return `${months[m - 1]} ${String(y).slice(2)}`;
 }
 
-function tooltipGbp(value: number | string | undefined, name: string) {
-  if (value == null || value === "") return ["—", name];
+function tooltipGbp(value: unknown, name: string) {
+  if (value == null || value === "" || Array.isArray(value)) return ["—", name];
   return [formatGbp(Number(value)), name];
 }
 

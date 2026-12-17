@@ -167,6 +167,40 @@ const MIGRATIONS: &[Migration] = &[
         version: 30,
         name: "document_carried",
         sql: include_str!("../migrations/0030_document_carried.sql"),
+    },    Migration {
+        version: 31,
+        name: "planning",
+        sql: include_str!("../migrations/0031_planning.sql"),
+    },
+    Migration {
+        version: 32,
+        name: "balance_snapshots",
+        sql: include_str!("../migrations/0032_balance_snapshots.sql"),
+    },
+    Migration {
+        version: 33,
+        name: "floor_overflow",
+        sql: include_str!("../migrations/0033_floor_overflow.sql"),
+    },
+    Migration {
+        version: 34,
+        name: "mcp_views",
+        sql: include_str!("../migrations/0034_mcp_views.sql"),
+    },
+    Migration {
+        version: 35,
+        name: "fx_holdings_view",
+        sql: include_str!("../migrations/0035_fx_holdings_view.sql"),
+    },
+    Migration {
+        version: 36,
+        name: "retirement_plan",
+        sql: include_str!("../migrations/0036_retirement.sql"),
+    },
+    Migration {
+        version: 37,
+        name: "net_worth_history",
+        sql: include_str!("../migrations/0037_net_worth_history.sql"),
     },
 ];
 
@@ -193,6 +227,20 @@ const USER_ROLE_DOWN_SQL: &str = include_str!("../migrations/down/0028_user_role
 const DOCUMENT_MODEL_DOWN_SQL: &str = include_str!("../migrations/down/0029_document_model.sql");
 #[cfg(test)]
 const DOCUMENT_CARRIED_DOWN_SQL: &str = include_str!("../migrations/down/0030_document_carried.sql");
+#[cfg(test)]
+const PLANNING_DOWN_SQL: &str = include_str!("../migrations/down/0031_planning.sql");
+#[cfg(test)]
+const BALANCE_SNAPSHOTS_DOWN_SQL: &str = include_str!("../migrations/down/0032_balance_snapshots.sql");
+#[cfg(test)]
+const FLOOR_OVERFLOW_DOWN_SQL: &str = include_str!("../migrations/down/0033_floor_overflow.sql");
+#[cfg(test)]
+const MCP_VIEWS_DOWN_SQL: &str = include_str!("../migrations/down/0034_mcp_views.sql");
+#[cfg(test)]
+const FX_HOLDINGS_DOWN_SQL: &str = include_str!("../migrations/down/0035_fx_holdings_view.sql");
+#[cfg(test)]
+const RETIREMENT_PLAN_DOWN_SQL: &str = include_str!("../migrations/down/0036_retirement.sql");
+#[cfg(test)]
+const NET_WORTH_DOWN_SQL: &str = include_str!("../migrations/down/0037_net_worth_history.sql");
 
 const LEDGER_DDL: &str = "CREATE TABLE IF NOT EXISTS _sqlx_migrations (
     version BIGINT PRIMARY KEY,
@@ -313,11 +361,24 @@ mod tests {
         rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
     }
 
+    async fn down_later_features(conn: &Connection) {
+        // GitHub main's planning, views, retirement forecast and net-worth history
+        // are versions 31–37, after Speed's document migrations. Roll those off
+        // before a down-script walks back through versions 30 and below.
+        conn.execute_batch(NET_WORTH_DOWN_SQL).await.unwrap();
+        conn.execute_batch(RETIREMENT_PLAN_DOWN_SQL).await.unwrap();
+        conn.execute_batch(FX_HOLDINGS_DOWN_SQL).await.unwrap();
+        conn.execute_batch(MCP_VIEWS_DOWN_SQL).await.unwrap();
+        conn.execute_batch(FLOOR_OVERFLOW_DOWN_SQL).await.unwrap();
+        conn.execute_batch(BALANCE_SNAPSHOTS_DOWN_SQL).await.unwrap();
+        conn.execute_batch(PLANNING_DOWN_SQL).await.unwrap();
+    }
+
     #[tokio::test]
     async fn fresh_db_applies_all_migrations() {
         let conn = mem().await;
         run(&conn).await.unwrap();
-        assert_eq!(applied_versions(&conn).await, (1..=30).collect::<Vec<_>>());
+        assert_eq!(applied_versions(&conn).await, (1..=37).collect::<Vec<_>>());
         // The real migration SQL produced real tables under libsql (dialect smoke check).
         assert!(app_table_count(&conn).await > 0);
         assert!(table_exists(&conn, "pending_receipt").await);
@@ -351,6 +412,12 @@ mod tests {
         assert!(column_exists(&conn, "pending_receipt", "purpose").await);
         assert!(column_exists(&conn, "transactions", "purpose").await);
         assert!(column_exists(&conn, "transactions", "claim_flags").await);
+        assert!(table_exists(&conn, "plan_accounts").await);
+        assert!(table_exists(&conn, "plan_events").await);
+        assert!(table_exists(&conn, "goals").await);
+        assert!(table_exists(&conn, "balance_snapshots").await);
+        assert!(table_exists(&conn, "retirement_plan").await);
+        assert!(table_exists(&conn, "net_worth_history").await);
     }
 
     #[tokio::test]
@@ -358,7 +425,7 @@ mod tests {
         let conn = mem().await;
         run(&conn).await.unwrap();
         run(&conn).await.unwrap(); // second run must be a no-op, not an error
-        assert_eq!(applied_versions(&conn).await, (1..=30).collect::<Vec<_>>());
+        assert_eq!(applied_versions(&conn).await, (1..=37).collect::<Vec<_>>());
     }
 
     #[tokio::test]
@@ -368,6 +435,7 @@ mod tests {
         let before = app_table_count(&conn).await;
         // 0027 adds purpose. 0025 adds claim_client and receipt_file. Take those off
         // first, then 0024, 0023, 0022, and 0021, which sit on pending_receipt, before Package B.
+        down_later_features(&conn).await;
         conn.execute_batch(DOCUMENT_CARRIED_DOWN_SQL).await.unwrap();
         conn.execute_batch(DOCUMENT_MODEL_DOWN_SQL).await.unwrap();
         conn.execute_batch(USER_ROLE_DOWN_SQL).await.unwrap();
@@ -395,14 +463,14 @@ mod tests {
         assert!(!table_exists(&conn, "claim_pack").await);
         assert!(!table_exists(&conn, "claim_pack_line").await);
         // 12 document/journal tables from 0029, plus the 7 tables the later downs remove.
-        assert_eq!(app_table_count(&conn).await, before - 19);
+        assert_eq!(app_table_count(&conn).await, before - 25);
         assert_eq!(applied_versions(&conn).await, (1..=19).collect::<Vec<_>>());
         run(&conn).await.unwrap();
         assert!(table_exists(&conn, "director_classification").await);
         assert!(column_exists(&conn, "pending_receipt", "claim_flags").await);
         assert!(table_exists(&conn, "receipt_asset_seen").await);
         assert!(table_exists(&conn, "claim_pack").await);
-        assert_eq!(applied_versions(&conn).await, (1..=30).collect::<Vec<_>>());
+        assert_eq!(applied_versions(&conn).await, (1..=37).collect::<Vec<_>>());
     }
 
     #[tokio::test]
@@ -410,6 +478,7 @@ mod tests {
         let conn = mem().await;
         run(&conn).await.unwrap();
         // 0027, 0025, 0024, 0023 and 0022 also alter pending_receipt; take them off first so version 21 can re-apply alone.
+        down_later_features(&conn).await;
         conn.execute_batch(DOCUMENT_CARRIED_DOWN_SQL).await.unwrap();
         conn.execute_batch(DOCUMENT_MODEL_DOWN_SQL).await.unwrap();
         conn.execute_batch(USER_ROLE_DOWN_SQL).await.unwrap();
@@ -427,13 +496,14 @@ mod tests {
         assert_eq!(applied_versions(&conn).await, (1..=20).collect::<Vec<_>>());
         run(&conn).await.unwrap();
         assert!(column_exists(&conn, "pending_receipt", "claim_flags").await);
-        assert_eq!(applied_versions(&conn).await, (1..=30).collect::<Vec<_>>());
+        assert_eq!(applied_versions(&conn).await, (1..=37).collect::<Vec<_>>());
     }
 
     #[tokio::test]
     async fn package_c_down_removes_seen_set_and_keeps_pending_receipt() {
         let conn = mem().await;
         run(&conn).await.unwrap();
+        down_later_features(&conn).await;
         conn.execute_batch(DOCUMENT_CARRIED_DOWN_SQL).await.unwrap();
         conn.execute_batch(DOCUMENT_MODEL_DOWN_SQL).await.unwrap();
         conn.execute_batch(USER_ROLE_DOWN_SQL).await.unwrap();
@@ -453,22 +523,46 @@ mod tests {
         assert!(table_exists(&conn, "receipt_asset_seen").await);
         assert!(column_exists(&conn, "pending_receipt", "extracted_supplier").await);
         assert!(table_exists(&conn, "claim_pack").await);
-        assert_eq!(applied_versions(&conn).await, (1..=30).collect::<Vec<_>>());
+        assert_eq!(applied_versions(&conn).await, (1..=37).collect::<Vec<_>>());
     }
+
+
+    #[tokio::test]
+    async fn mcp_views_are_selectable() {
+        // Preparing a SELECT against each reporting view fails if any referenced column
+        // drifts from the real schema — cheap guard for the MCP `query` tool surface.
+        let conn = mem().await;
+        run(&conn).await.unwrap();
+        for v in [
+            "v_accounts", "v_transactions", "v_plan_accounts", "v_plan_events", "v_bills",
+            "v_goals", "v_holdings", "v_categories", "v_net_worth_history",
+        ] {
+            conn.query(&format!("SELECT * FROM {v} LIMIT 1"), ())
+                .await
+                .unwrap_or_else(|e| panic!("view {v} broken: {e}"));
+        }
+        // The MCP `query` tool wraps user SQL as `SELECT * FROM (<sql>) LIMIT n` — make sure
+        // the wrapper also accepts a WITH…SELECT inside the subquery.
+        conn.query(
+            "SELECT * FROM (WITH m AS (SELECT 1 AS x) SELECT * FROM m) LIMIT 201",
+            (),
+        )
+        .await
+        .unwrap();
+    }
+
 
     #[tokio::test]
     async fn preseeded_ledger_runs_nothing() {
-        // Simulate a DB whose ledger already records every known version as applied (with a
-        // non-empty checksum that must never be read), but the tables do NOT exist. A
-        // version-presence runner must skip all of them; a checksum-reading runner would crash,
-        // and a re-running one would build tables. We assert no app table was created.
+        // Ledger records every known version as applied (checksums are never read).
+        // Tables are absent. A version-presence runner must skip them all.
         let conn = mem().await;
         conn.execute_batch(LEDGER_DDL).await.unwrap();
-        for v in 1..=30i64 {
+        for m in MIGRATIONS {
             conn.execute(
                 "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
                  VALUES (?1, 'x', 1, ?2, 0)",
-                libsql::params![v, vec![0xde_u8, 0xad]],
+                libsql::params![m.version, vec![0xde_u8, 0xad]],
             )
             .await
             .unwrap();
@@ -485,6 +579,7 @@ mod tests {
     async fn manual_details_down_removes_only_the_new_columns() {
         let conn = mem().await;
         run(&conn).await.unwrap();
+        down_later_features(&conn).await;
         conn.execute_batch(DOCUMENT_CARRIED_DOWN_SQL).await.unwrap();
         conn.execute_batch(DOCUMENT_MODEL_DOWN_SQL).await.unwrap();
         conn.execute_batch(USER_ROLE_DOWN_SQL).await.unwrap();
@@ -500,7 +595,7 @@ mod tests {
         run(&conn).await.unwrap();
         assert!(column_exists(&conn, "pending_receipt", "ocr_text").await);
         assert!(column_exists(&conn, "pending_receipt", "detail_source").await);
-        assert_eq!(applied_versions(&conn).await, (1..=30).collect::<Vec<_>>());
+        assert_eq!(applied_versions(&conn).await, (1..=37).collect::<Vec<_>>());
     }
 
     #[tokio::test]
@@ -568,6 +663,7 @@ mod tests {
         assert_eq!(kind, "standard");
         assert_eq!(status, "final");
 
+        down_later_features(&conn).await;
         conn.execute_batch(DOCUMENT_CARRIED_DOWN_SQL).await.unwrap();
         conn.execute_batch(DOCUMENT_MODEL_DOWN_SQL).await.unwrap();
         conn.execute_batch(USER_ROLE_DOWN_SQL).await.unwrap();
@@ -630,6 +726,7 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(party, "Client-X");
+        down_later_features(&conn).await;
         conn.execute_batch(DOCUMENT_CARRIED_DOWN_SQL).await.unwrap();
         conn.execute_batch(DOCUMENT_MODEL_DOWN_SQL).await.unwrap();
         conn.execute_batch(USER_ROLE_DOWN_SQL).await.unwrap();
@@ -830,6 +927,7 @@ mod tests {
         assert_eq!(receipts_before, receipts_after);
         assert_eq!(txns_before, txns_after);
         assert_eq!(accounts_before, accounts_after);
+        down_later_features(&conn).await;
         conn.execute_batch(DOCUMENT_CARRIED_DOWN_SQL).await.unwrap();
         conn.execute_batch(DOCUMENT_MODEL_DOWN_SQL).await.unwrap();
         conn.execute_batch(USER_ROLE_DOWN_SQL).await.unwrap();
@@ -927,6 +1025,7 @@ mod tests {
             "an unknown role is refused, got {unknown}"
         );
 
+        down_later_features(&conn).await;
         conn.execute_batch(DOCUMENT_CARRIED_DOWN_SQL).await.unwrap();
         conn.execute_batch(DOCUMENT_MODEL_DOWN_SQL).await.unwrap();
         conn.execute_batch(USER_ROLE_DOWN_SQL).await.unwrap();
@@ -941,7 +1040,7 @@ mod tests {
         run(&conn).await.unwrap();
         assert_eq!(role_of(&conn, "John").await.as_deref(), Some("approver"));
         assert_eq!(role_of(&conn, "finance-ro").await, None);
-        assert_eq!(applied_versions(&conn).await, (1..=30).collect::<Vec<_>>());
+        assert_eq!(applied_versions(&conn).await, (1..=37).collect::<Vec<_>>());
     }
 
     #[tokio::test]
@@ -975,6 +1074,7 @@ mod tests {
         conn.execute("DELETE FROM document WHERE status = 'signed_outside'", ())
             .await
             .unwrap();
+        down_later_features(&conn).await;
         conn.execute_batch(DOCUMENT_CARRIED_DOWN_SQL).await.unwrap();
         assert!(!column_exists(&conn, "document_version", "amount_unmatched").await);
         let refused = conn
