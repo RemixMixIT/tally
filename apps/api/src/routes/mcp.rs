@@ -761,7 +761,7 @@ async fn call_tool(state: &AppState, name: &str, args: &Value) -> Result<String,
                 Some(b) => {
                     state
                         .db
-                        .update_bill(b.id, Some(name), min, max, next_due, regex, enabled)
+                        .update_bill(b.id, Some(name), min, max, next_due, regex, enabled, None, None, None)
                         .await
                         .map_err(err)?;
                     Ok(format!("Updated bill #{} ({name}).", b.id))
@@ -782,13 +782,15 @@ async fn call_tool(state: &AppState, name: &str, args: &Value) -> Result<String,
                             next_due,
                             regex,
                             None,
+                            None,
+                            false,
                         )
                         .await
                         .map_err(err)?;
                     if enabled == Some(false) {
                         state
                             .db
-                            .update_bill(id, None, None, None, None, None, Some(false))
+                            .update_bill(id, None, None, None, None, None, Some(false), None, None, None)
                             .await
                             .map_err(err)?;
                     }

@@ -1,0 +1,16 @@
+[Unit]
+Description=Tally OneDrive filer
+After=docker.service
+
+[Service]
+Type=oneshot
+# /var/lib/docker is not traversable by john. The data directory itself is
+# uid 1000. Root can reach it and uses John's existing rclone config. No new
+# remote or credential is created.
+User=root
+Environment=RCLONE_CONFIG=/home/john/.config/rclone/rclone.conf
+Environment=TALLY_FILING_ROOT=/var/lib/docker/volumes/tally_tally-data/_data
+Environment=TALLY_FILING_REMOTE=onedrive:
+Environment=TALLY_FILING_RETRY_SECONDS=0,60,300
+ExecStart=/home/john/apps/tally/scripts/tally-onedrive-filer
+Nice=10

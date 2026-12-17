@@ -21,6 +21,23 @@ use rand::Rng;
 use serde::Deserialize;
 use totp_rs::{Algorithm, Secret, TOTP};
 
+/// Document and journal role. Separate from `is_admin`. Unknown values are no role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Approver,
+    Preparer,
+}
+
+impl Role {
+    pub fn parse(raw: Option<&str>) -> Option<Self> {
+        match raw.map(str::trim) {
+            Some("approver") => Some(Self::Approver),
+            Some("preparer") => Some(Self::Preparer),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct User {
     pub id: i64,
@@ -31,7 +48,11 @@ pub struct User {
     pub totp_enrolled: i64,
     pub recovery_codes_enc: Option<Vec<u8>>,
     pub recovery_codes_nonce: Option<Vec<u8>>,
+    /// 1 = full access (existing users). 0 = read-only: no write, import, delete, admin, or settings.
     pub is_admin: i64,
+    /// Document and journal role. None means no document or journal access.
+    /// Set by migration or a Cursor job, never by an admin or settings screen.
+    pub role: Option<Role>,
     pub created_at: i64,
     pub last_login_at: Option<i64>,
     /// Highest TOTP time-step already consumed — prevents replay within the validity window.
@@ -53,6 +74,11 @@ impl FromLibsqlRow for User {
             recovery_codes_enc: { let i = c.req("recovery_codes_enc")?; row.get(i)? },
             recovery_codes_nonce: { let i = c.req("recovery_codes_nonce")?; row.get(i)? },
             is_admin: { let i = c.req("is_admin")?; row.get(i)? },
+            role: {
+                let i = c.req("role")?;
+                let raw: Option<String> = row.get(i)?;
+                Role::parse(raw.as_deref())
+            },
             created_at: { let i = c.req("created_at")?; row.get(i)? },
             last_login_at: { let i = c.req("last_login_at")?; row.get(i)? },
             last_totp_step: { let i = c.req("last_totp_step")?; row.get(i)? },

@@ -36,7 +36,7 @@ type Point = {
 export function NetWorthCard() {
   const history = useQuery({
     queryKey: ["net-worth-history"],
-    queryFn: () => api.get<{ points: Point[] }>("/api/net-worth/history?days=365"),
+    queryFn: () => api.get<{ points: Point[] }>("/api/net-worth/daily?days=365"),
     staleTime: 5 * 60_000,
   });
   // Pension is locked until ~57, so "without" is the spendable-reality view.

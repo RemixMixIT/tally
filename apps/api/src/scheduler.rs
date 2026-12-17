@@ -1,6 +1,10 @@
 //! Background scheduler that periodically iterates enabled consents and runs the importer.
 //!
-//! Default schedule: every hour at minute 7 (chosen to dodge other typical cron-on-the-hour load).
+//! Default schedule: four times a day at minute 7 (00:07, 06:07, 12:07, 18:07).
+//! UK Open Banking caps unattended AIS at about 4 calls/day per endpoint unless
+//! the user's IP is sent as `X-PSU-IP`. The old hourly cron exhausted Tide's
+//! quota by mid-morning, after which transaction fetches 429'd and were stored
+//! as a successful empty sync.
 //! Configurable via `TALLY_SYNC_CRON` env var (5- or 6-field cron expression).
 
 use crate::importer::Importer;
@@ -14,8 +18,8 @@ use tracing::{error, info};
 pub async fn start_scheduler(state: Arc<AppState>) -> Result<JobScheduler> {
     let sched = JobScheduler::new().await?;
 
-    let cron_expr = std::env::var("TALLY_SYNC_CRON")
-        .unwrap_or_else(|_| "0 7 * * * *".to_string()); // sec min hour dom mon dow — every hour at :07
+    let cron_expr =
+        std::env::var("TALLY_SYNC_CRON").unwrap_or_else(|_| "0 7 0,6,12,18 * * *".to_string()); // 4× daily at :07
 
     let state_clone = state.clone();
     let job = Job::new_async(cron_expr.as_str(), move |_uuid, _l| {
@@ -46,6 +50,127 @@ pub async fn start_scheduler(state: Arc<AppState>) -> Result<JobScheduler> {
         })
     })?;
     sched.add(bills_job).await?;
+
+    // Batty valuation CSV (rclone-copied onto /app/inbound). Cadence is twice daily
+    // on Batty; poll every 15 minutes so a 06:45 / 14:20 copy is picked up quickly.
+    let state_clone = state.clone();
+    let feed_job = Job::new_async("0 5,20,35,50 * * * *", move |_uuid, _l| {
+        let state = state_clone.clone();
+        Box::pin(async move {
+            crate::valuation_feed::run_scheduled(&state.db).await;
+        })
+    })?;
+    sched.add(feed_job).await?;
+
+    // Vanquis PDFs copied onto /app/inbound/vanquis by host rclone
+    // (Dropbox drop folder; OneDrive archive after import).
+    let state_clone = state.clone();
+    let vanquis_job = Job::new_async("0 8,23,38,53 * * * *", move |_uuid, _l| {
+        let state = state_clone.clone();
+        Box::pin(async move {
+            crate::vanquis::run_scheduled(&state.db).await;
+        })
+    })?;
+    sched.add(vanquis_job).await?;
+
+    // Capital on Tap PDFs copied onto /app/inbound/capital-on-tap by host rclone
+    // (Dropbox drop folder; OneDrive archive after import).
+    let state_clone = state.clone();
+    let cot_job = Job::new_async("0 9,24,39,54 * * * *", move |_uuid, _l| {
+        let state = state_clone.clone();
+        Box::pin(async move {
+            crate::capital_on_tap::run_scheduled(&state.db).await;
+        })
+    })?;
+    sched.add(cot_job).await?;
+
+    // Receipt intake stays off unless TALLY_IMMICH_RECEIPTS=1. Every 2 minutes is inside
+    // the five-minute REQ-001 window. The job is not registered while the adapter is off.
+    if crate::receipt::immich_receipts_enabled() {
+        let state_clone = state.clone();
+        let receipt_cron = std::env::var("TALLY_RECEIPT_POLL_CRON")
+            .unwrap_or_else(|_| "0 */2 * * * *".to_string());
+        let receipt_job = Job::new_async(receipt_cron.as_str(), move |_uuid, _l| {
+            let state = state_clone.clone();
+            Box::pin(async move {
+                if let Err(e) = crate::receipt::poll_immich(&state.db).await {
+                    error!("immich receipt poll failed: {e:#}");
+                }
+            })
+        })?;
+        sched.add(receipt_job).await?;
+        info!(cron = %receipt_cron, "immich receipt poller enabled");
+    } else {
+        info!("immich receipt poller off (TALLY_IMMICH_RECEIPTS is not 1)");
+    }
+
+    // Business Outlook intake ships off until B17 turns the flags on.
+    if crate::outlook_adapter::adapter_enabled() {
+        let adapter_cron =
+            std::env::var("TALLY_OUTLOOK_POLL_CRON").unwrap_or_else(|_| "0 */5 * * * *".to_string());
+        let adapter_job = Job::new_async(adapter_cron.as_str(), move |_uuid, _l| {
+            Box::pin(async move {
+                let report = crate::outlook_adapter::poll_once().await;
+                info!(skipped = report.skipped, reason = %report.reason, submitted = report.submitted, "outlook adapter poll");
+            })
+        })?;
+        sched.add(adapter_job).await?;
+        info!(cron = %adapter_cron, "outlook intake adapter enabled");
+    } else {
+        info!("outlook intake adapter off (TALLY_OUTLOOK_ADAPTER is not 1)");
+    }
+    if crate::intake_consumer::consumer_enabled() {
+        let state_clone = state.clone();
+        let intake_cron = crate::intake_consumer::poll_cron();
+        let intake_job = Job::new_async(intake_cron.as_str(), move |_uuid, _l| {
+            let state = state_clone.clone();
+            Box::pin(async move {
+                let result = crate::intake_consumer::poll_once(&state.db).await;
+                info!(result, "tally intake consumer poll");
+            })
+        })?;
+        sched.add(intake_job).await?;
+        info!(cron = %intake_cron, "tally intake consumer enabled");
+    } else {
+        info!("tally intake consumer off (TALLY_INTAKE_CONSUMER is not 1)");
+    }
+
+    // Link a pending photo, email, or manual account receipt when the debit
+    // is already in Tally. This does not insert a transaction and does not
+    // change the importers. Already matched receipts are left as they are.
+    let state_clone = state.clone();
+    let manual_match_job = Job::new_async("0 */2 * * * *", move |_uuid, _l| {
+        let state = state_clone.clone();
+        Box::pin(async move {
+            if let Err(e) = state.db.link_arrived_account_expenses().await {
+                error!("pending receipt match failed: {e:#}");
+            }
+        })
+    })?;
+    sched.add(manual_match_job).await?;
+
+    // Nightly hash-chain check. UTC, after the 03:20 volume backup. A break is
+    // recorded on settings and logged; the chain itself is not extended.
+    let state_clone = state.clone();
+    let chain_job = Job::new_async("0 40 3 * * *", move |_uuid, _l| {
+        let state = state_clone.clone();
+        Box::pin(async move {
+            if let Err(e) = crate::audit_chain::check_and_record(&state.db.conn).await {
+                error!("audit chain check failed: {e:#}");
+            }
+        })
+    })?;
+    sched.add(chain_job).await?;
+
+    // Filing results land in the outbox. Read them within a minute.
+    let state_clone = state.clone();
+    let filing_job = Job::new_async("0 * * * * *", move |_uuid, _l| {
+        let state = state_clone.clone();
+        Box::pin(async move {
+            crate::filing::poll(&state.db).await;
+        })
+    })?;
+    sched.add(filing_job).await?;
 
     // Net worth: record the daily history row at 08:10 (after the morning quote refresh
     // traffic; upsert-by-day so timing is not critical).
@@ -82,6 +207,27 @@ pub async fn start_scheduler(state: Arc<AppState>) -> Result<JobScheduler> {
 
     sched.start().await?;
     info!(cron = %cron_expr, "scheduler started");
+
+    let startup_state = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+        crate::valuation_feed::run_scheduled(&startup_state.db).await;
+        crate::vanquis::run_scheduled(&startup_state.db).await;
+        crate::capital_on_tap::run_scheduled(&startup_state.db).await;
+        if crate::receipt::immich_receipts_enabled() {
+            if let Err(e) = crate::receipt::poll_immich(&startup_state.db).await {
+                error!("startup immich receipt poll failed: {e:#}");
+            }
+        }
+        if crate::outlook_adapter::adapter_enabled() {
+            let report = crate::outlook_adapter::poll_once().await;
+            info!(skipped = report.skipped, reason = %report.reason, submitted = report.submitted, "startup outlook adapter poll");
+        }
+        if let Err(e) = startup_state.db.link_arrived_account_expenses().await {
+            error!("startup pending receipt match failed: {e:#}");
+        }
+        crate::filing::poll(&startup_state.db).await;
+    });
     Ok(sched)
 }
 
@@ -104,7 +250,8 @@ pub async fn check_reminders(state: Arc<AppState>) {
         Ok(rs) => {
             for r in rs {
                 // Advance the deadline until it's in the future (handles long-dormant reminders).
-                let mut due = crate::recurrence::next_occurrence(&r.freq, r.every_n, r.anchor_day, r.due_at);
+                let mut due =
+                    crate::recurrence::next_occurrence(&r.freq, r.every_n, r.anchor_day, r.due_at);
                 while due <= now {
                     due = crate::recurrence::next_occurrence(&r.freq, r.every_n, r.anchor_day, due);
                 }
@@ -258,5 +405,8 @@ pub async fn run_all_consents(state: Arc<AppState>) {
             ),
             Err(e) => error!(consent = %consent.nickname, "consent sync failed: {e:#}"),
         }
+    }
+    if let Err(e) = state.db.link_arrived_account_expenses().await {
+        error!("pending receipt match after sync failed: {e:#}");
     }
 }

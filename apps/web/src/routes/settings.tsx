@@ -15,7 +15,7 @@ import {
   Trash2,
   RefreshCw,
 } from "lucide-react";
-import { api } from "@/lib/api";
+import { api, type ApiError } from "@/lib/api";
 import type { MeResponse, Category, Rule } from "@/types/api";
 
 export const Route = createFileRoute("/settings")({ component: SettingsPage });
@@ -40,6 +40,8 @@ function SettingsPage() {
         </p>
       </section>
 
+      <StaleHoldingsSection />
+      <EmailReceiptsSection />
       <TwoFactorSection enrolled={!!me.data?.totp_enrolled} />
       <TelegramSection />
       <AiSettingsSection />
@@ -47,6 +49,100 @@ function SettingsPage() {
       <RulesSection />
       <McpConnectSection />
     </div>
+  );
+}
+
+function StaleHoldingsSection() {
+  const qc = useQueryClient();
+  const stale = useQuery({
+    queryKey: ["stale-holdings"],
+    queryFn: () =>
+      api.get<{
+        enabled: boolean;
+        thresholds: {
+          sipp_days: number;
+          trading_days: number;
+          isa_days: number;
+          property_days: number;
+          crowdcube_days: number;
+          pension_days: number;
+          other_days: number;
+        };
+      }>("/api/stale-holdings"),
+  });
+  const toggle = useMutation({
+    mutationFn: (enabled: boolean) => api.patch("/api/stale-holdings", { enabled }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["stale-holdings"] });
+      qc.invalidateQueries({ queryKey: ["financial-items"] });
+      qc.invalidateQueries({ queryKey: ["retirement"] });
+    },
+  });
+  const t = stale.data?.thresholds;
+  const on = stale.data?.enabled !== false;
+  return (
+    <section className="card p-6 space-y-3 fade-in-1">
+      <h2 className="text-lg font-semibold">Stale holdings</h2>
+      <p className="text-sm text-mid">
+        Flags a valuation when its latest snapshot is older than the class threshold.
+        Insurance and protection stay unflagged. Switching this off hides the flag.
+      </p>
+      <label className="flex items-center gap-2 text-sm">
+        <input
+          type="checkbox"
+          checked={!!stale.data?.enabled}
+          disabled={stale.isLoading || toggle.isPending}
+          onChange={(e) => toggle.mutate(e.target.checked)}
+        />
+        Show the stale flag
+      </label>
+      {on && t && (
+        <p className="text-xs text-mid">
+          Days: SIPP {t.sipp_days}, FX and trading {t.trading_days}, ISA {t.isa_days}, property{" "}
+          {t.property_days}, Crowdcube {t.crowdcube_days}, other pensions {t.pension_days}, everything
+          else {t.other_days}.
+        </p>
+      )}
+    </section>
+  );
+}
+
+function EmailReceiptsSection() {
+  const health = useQuery({
+    queryKey: ["email-receipts"],
+    queryFn: () =>
+      api.get<{
+        adapter_enabled: boolean;
+        consumer_enabled: boolean;
+        channel_ref: string;
+        folder: string;
+        adapter_cadence: string;
+        consumer_cadence: string;
+        active: boolean;
+        note: string;
+        result?: string;
+      }>("/api/email-receipts"),
+  });
+  const poll = useMutation({
+    mutationFn: () => api.post("/api/email-receipts/poll"),
+    onSuccess: () => health.refetch(),
+  });
+  const row = health.data;
+  return (
+    <section className="card p-6 space-y-3 fade-in-1">
+      <h2 className="text-lg font-semibold">Email receipts</h2>
+      <p className="text-sm text-mid">
+        Channel {row?.channel_ref ?? "CH-TALLY-1"} reads {row?.folder ?? "Inbox/Tally receipts"}.
+        The adapter runs {row?.adapter_cadence ?? "every 5 minutes"} and stays{" "}
+        {row?.adapter_enabled ? "on" : "off"}. The consumer runs{" "}
+        {row?.consumer_cadence ?? "every 2 minutes"} and stays {row?.consumer_enabled ? "on" : "off"}.
+        The channel is {row?.active ? "active" : "not active"}.
+      </p>
+      <p className="text-sm">{row?.note ?? "Mailbox sign-in is B17, not this page."}</p>
+      <button className="btn-secondary text-sm" type="button" disabled={poll.isPending} onClick={() => poll.mutate()}>
+        {poll.isPending ? "Checking" : "Poll now"}
+      </button>
+    </section>
   );
 }
 
@@ -456,6 +552,23 @@ function McpConnectSection() {
   );
 }
 
+function failureStatus(error: unknown): string {
+  if (error && typeof error === "object" && "status" in error) {
+    const status = (error as ApiError).status;
+    if (typeof status === "number" && status > 0) return String(status);
+  }
+  return "error";
+}
+
+function isWrongCode(error: unknown): boolean {
+  if (error && typeof error === "object" && "message" in error) {
+    return String((error as ApiError).message ?? "")
+      .toLowerCase()
+      .includes("code didn't match");
+  }
+  return false;
+}
+
 function TwoFactorSection({ enrolled }: { enrolled: boolean }) {
   const qc = useQueryClient();
   const [enrol, setEnrol] = useState<{ qr_png_base64: string; secret_b64: string } | null>(null);
@@ -540,6 +653,11 @@ function TwoFactorSection({ enrolled }: { enrolled: boolean }) {
           >
             {startEnrol.isPending ? "Generating QR…" : "Enrol 2FA"}
           </button>
+          {startEnrol.isError && (
+            <p className="text-sm text-danger">
+              Could not start 2FA set-up: {failureStatus(startEnrol.error)}
+            </p>
+          )}
         </>
       ) : (
         <form onSubmit={submitCode} className="space-y-3">
@@ -561,11 +679,16 @@ function TwoFactorSection({ enrolled }: { enrolled: boolean }) {
             value={code}
             onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))}
           />
-          {confirm.isError && (
-            <p className="text-sm text-danger">
-              Code didn't match. Enter the latest 6-digit code from your authenticator and try again.
-            </p>
-          )}
+          {confirm.isError &&
+            (isWrongCode(confirm.error) ? (
+              <p className="text-sm text-danger">
+                Code didn't match. Enter the latest 6-digit code from your authenticator and try again.
+              </p>
+            ) : (
+              <p className="text-sm text-danger">
+                Could not confirm 2FA: {failureStatus(confirm.error)}
+              </p>
+            ))}
           <button
             type="submit"
             className="btn-primary"

@@ -38,6 +38,7 @@ RUN cargo chef cook --release --recipe-path recipe.json
 
 COPY apps/api/Cargo.toml apps/api/Cargo.lock ./
 COPY apps/api/src ./src
+COPY apps/api/certs ./certs
 COPY apps/api/migrations ./migrations
 COPY apps/api/templates ./templates
 COPY apps/api/static ./static
@@ -53,7 +54,7 @@ RUN strip target/release/tally
 # ---- runtime --------------------------------------------------------------
 FROM debian:bookworm-slim@sha256:0104b334637a5f19aa9c983a91b54c89887c0984081f2068983107a6f6c21eeb AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl \
+    ca-certificates curl poppler-utils tesseract-ocr \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 1000 tally \
     && useradd --uid 1000 --gid tally --shell /bin/bash --create-home tally
@@ -66,7 +67,9 @@ COPY --from=builder /app/static /app/static
 # Bundle the built SPA into the static-serve directory.
 COPY --from=web-build /web/dist /app/web
 
-RUN mkdir -p /app/data && chown -R tally:tally /app
+COPY apps/api/certs/remixmix-lan-ca.crt /usr/local/share/ca-certificates/remixmix-lan-ca.crt
+RUN update-ca-certificates
+RUN mkdir -p /app/data /app/data/receipt-files && chown -R tally:tally /app
 USER tally
 EXPOSE 3001
 HEALTHCHECK --interval=60s --timeout=5s --start-period=15s --retries=3 \

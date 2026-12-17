@@ -1,381 +1,338 @@
-/**
- * Retirement forecast — "I want to retire at N, am I on track?"
- *
- * The backend does all the maths (see api/retirement.rs): the LGPS defined benefit and
- * state pension arrive at ~67/68 regardless; the invested pot (AJ Bell SIPP + SCAVCs)
- * has to bridge the years in between. This page edits the assumptions and shows the
- * verdict + the monthly saving needed. Everything is in today's money.
- */
-import { createFileRoute } from "@tanstack/react-router";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { createFileRoute, Link } from "@tanstack/react-router";
+import { FreshnessPill } from "@/components/FreshnessPill";
+import { headlineCount, type StaleHoldingsSummary } from "@/lib/staleHoldings";
+import { useQuery } from "@tanstack/react-query";
+import { api } from "@/lib/api";
+import { formatGbp } from "@/lib/format";
+import type { RetirementReport, RetirementTrackerPoint } from "@/types/api";
 import {
   ResponsiveContainer,
-  AreaChart,
-  Area,
-  Tooltip,
+  LineChart,
+  Line,
   XAxis,
   YAxis,
+  Tooltip,
   CartesianGrid,
+  Legend,
   ReferenceLine,
 } from "recharts";
-import { api } from "@/lib/api";
-import { formatMoney } from "@/lib/format";
-import { NotesPanel } from "@/components/NotesPanel";
-import {
-  chartColors,
-  chartAxisProps,
-  chartTooltipStyle,
-  chartGradients,
-} from "@/lib/chart-theme";
+import { chartAxisProps, chartTooltipStyle, chartColors } from "@/lib/chart-theme";
 
 export const Route = createFileRoute("/retirement")({ component: RetirementPage });
 
-type Plan = {
-  birth_date: string | null;
-  target_age: number;
-  target_income_annual: number;
-  growth_pct: number;
-  salary_annual: number;
-  lgps_start: string | null;
-  lgps_age: number;
-  state_pension_annual: number;
-  state_pension_age: number;
-  monthly_contribution: number;
-  include_general_investments: boolean;
-};
+function dashGbp(n: number | null | undefined): string {
+  return n == null ? "—" : formatGbp(n);
+}
 
-type Forecast = {
-  configured: boolean;
-  age_now: number | null;
-  years_to_target: number | null;
-  pot_now: number;
-  lgps_annual_at_target: number;
-  lgps_service_years_at_target: number;
-  required_pot: number;
-  bridge_cost: number;
-  topup_cost: number;
-  perpetual_cost: number;
-  projected_pot: number;
-  on_track: boolean;
-  shortfall: number;
-  required_monthly: number;
-  projection: { age: number; projected: number; with_required: number }[];
-};
+function impliedAnnual(pnl: number | null, capital: number | null): string {
+  if (pnl == null || capital == null || capital === 0) return "—";
+  return `${(((pnl / capital) * 12) * 100).toFixed(0)}%`;
+}
+
+function planRate(r: number | null | undefined): string {
+  return r == null ? "—" : `${Math.round(r * 100)}%`;
+}
+
+function axisGbp(n: number): string {
+  if (Math.abs(n) >= 1000) return `£${(n / 1000).toFixed(n % 1000 === 0 ? 0 : 1)}k`;
+  return `£${Math.round(n)}`;
+}
+
+function pathTick(date: string): string {
+  const [y, m, d] = date.split("-").map(Number);
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  if (y === 2026 && m === 9 && d === 7) return "Start";
+  return `${months[m - 1]} ${String(y).slice(2)}`;
+}
+
+function tooltipGbp(value: unknown, name: string) {
+  if (value == null || value === "" || Array.isArray(value)) return ["—", name];
+  return [formatGbp(Number(value)), name];
+}
 
 function RetirementPage() {
-  const qc = useQueryClient();
-  const data = useQuery({
+  const q = useQuery({
     queryKey: ["retirement"],
-    queryFn: () => api.get<{ plan: Plan; forecast: Forecast }>("/api/retirement"),
+    queryFn: () => api.get<{ retirement: RetirementReport }>("/api/retirement"),
   });
-
-  const [draft, setDraft] = useState<Partial<Plan>>({});
-  // Seed the form once the stored plan arrives.
-  useEffect(() => {
-    if (data.data?.plan) setDraft(data.data.plan);
-  }, [data.data?.plan]);
-
-  const save = useMutation({
-    mutationFn: (patch: Partial<Plan>) =>
-      api.put<{ plan: Plan; forecast: Forecast }>("/api/retirement", patch),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["retirement"] }),
+  const r = q.data?.retirement;
+  const stale = useQuery({
+    queryKey: ["stale-holdings"],
+    queryFn: () => api.get<StaleHoldingsSummary>("/api/stale-holdings"),
   });
-
-  const notes = useQuery({
-    queryKey: ["retirement-notes"],
-    queryFn: () => api.get<{ text: string }>("/api/retirement/notes"),
-  });
-  const saveNotes = useMutation({
-    mutationFn: (text: string) => api.put("/api/retirement/notes", { text }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["retirement-notes"] }),
-  });
-
-  const f = data.data?.forecast;
-  const plan = data.data?.plan;
-
-  const num = (v: unknown) =>
-    v === "" || v == null ? undefined : Number(v);
-
-  const field = (
-    label: string,
-    key: keyof Plan,
-    opts: { type?: "text" | "number" | "date"; placeholder?: string; step?: string } = {},
-  ) => (
-    <div>
-      <label className="text-[10px] uppercase tracking-widest text-mid font-semibold">
-        {label}
-      </label>
-      <input
-        className="input mono"
-        type={opts.type ?? "number"}
-        step={opts.step}
-        placeholder={opts.placeholder}
-        value={(draft[key] as string | number | null) ?? ""}
-        onChange={(e) =>
-          setDraft((d) => ({
-            ...d,
-            [key]:
-              (opts.type ?? "number") === "number"
-                ? num(e.target.value)
-                : e.target.value || null,
-          }))
-        }
-      />
-    </div>
-  );
-
-  const gbp = (v: number) => formatMoney(Math.round(v * 100));
+  const staleCount = headlineCount(stale.data);
 
   return (
-    <div className="p-8 md:p-12 space-y-8 max-w-[1280px]">
+    <div className="p-8 md:p-12 space-y-8 max-w-[1100px]">
       <header className="fade-in">
-        <h1 className="text-4xl mb-2">
+        <p className="text-xs uppercase tracking-widest text-mid mb-3">2030 test</p>
+        <h1 className="text-4xl md:text-5xl mb-2">
           <em>Retirement</em>
         </h1>
-        <p className="text-mid text-sm">
-          LGPS + state pension arrive around {plan?.lgps_age ?? 67}. Your invested pot
-          (SIPP + SCAVCs) bridges the years before that. All figures in today&apos;s money.
+        <p className="text-mid text-sm max-w-2xl">
+          Trailing six-month average net P&amp;L across SIPP, Global Prime, and ISA versus the
+          path to £9,000 a month by December 2030. Deposits are not profit. Implied is this
+          month annualised against the SIPP ~13% and FX ~30% planning rates. Forecasts on the
+          other page compound a pot — that is a different model.
         </p>
+        {staleCount != null && (
+          <p className="text-sm mt-3 font-semibold">{staleCount} stale</p>
+        )}
       </header>
 
-      {/* Verdict */}
-      {f && f.configured && (
-        <section
-          className={`card p-7 fade-in-1 border-l-4 ${
-            f.on_track ? "border-l-green" : "border-l-danger"
-          }`}
-        >
-          <p className="text-[10px] uppercase tracking-widest text-mid mb-2">
-            Retiring at {plan?.target_age} —{" "}
-            {f.on_track ? "on track" : "not on track yet"}
-          </p>
-          <div className="grid md:grid-cols-4 gap-6">
-            <div>
-              <p className="text-[10px] uppercase tracking-widest text-mid mb-1">
-                Pot needed at {plan?.target_age}
-              </p>
-              <p className="font-extrabold text-2xl mono">{gbp(f.required_pot)}</p>
-            </div>
-            <div>
-              <p className="text-[10px] uppercase tracking-widest text-mid mb-1">
-                Projected pot
-              </p>
-              <p
-                className={`font-extrabold text-2xl mono ${
-                  f.on_track ? "text-green" : "text-danger"
-                }`}
-              >
-                {gbp(f.projected_pot)}
-              </p>
-            </div>
-            <div>
-              <p className="text-[10px] uppercase tracking-widest text-mid mb-1">
-                Needed per month
-              </p>
-              <p className="font-extrabold text-2xl mono">
-                {gbp(f.required_monthly)}
-              </p>
-              <p className="text-[11px] text-mid">
-                vs {gbp(plan?.monthly_contribution ?? 0)} now
-              </p>
-            </div>
-            <div>
-              <p className="text-[10px] uppercase tracking-widest text-mid mb-1">
-                Pot today
-              </p>
-              <p className="font-extrabold text-2xl mono">{gbp(f.pot_now)}</p>
-              <p className="text-[11px] text-mid">
-                {f.years_to_target?.toFixed(1)} years to go
-              </p>
-            </div>
-          </div>
-          <p className="text-sm text-mid mt-4">
-            The {gbp(f.required_pot)} covers: {gbp(f.bridge_cost)} full income from{" "}
-            {plan?.target_age} to {plan?.lgps_age}
-            {f.topup_cost > 0 &&
-              ` · ${gbp(f.topup_cost)} top-ups until the state pension at ${plan?.state_pension_age}`}
-            {f.perpetual_cost > 0 &&
-              ` · ${gbp(f.perpetual_cost)} (25×) for the gap that LGPS + state pension never cover`}
-            {f.perpetual_cost === 0 &&
-              ` — after ${plan?.lgps_age}, LGPS (~${gbp(f.lgps_annual_at_target)}/yr) + state pension cover the target income on their own`}
-            .
-          </p>
-        </section>
-      )}
-      {f && !f.configured && (
-        <section className="card p-7 fade-in-1">
-          <p className="text-sm">
-            Set your <strong>date of birth</strong> (and LGPS start date) below, then
-            save — the forecast needs them to count the years.
-          </p>
-        </section>
+      {q.isError && (
+        <p className="text-sm text-danger">Could not load the retirement report.</p>
       )}
 
-      {/* Projection chart */}
-      {f && f.configured && f.projection.length > 1 && (
-        <section className="card p-7 fade-in-2">
-          <div className="flex items-baseline justify-between mb-4">
-            <h2 className="text-2xl">
-              Pot <em>projection</em>
-            </h2>
-            <p className="text-xs uppercase tracking-widest text-mid">
-              solid: current savings · dashed line: pot needed
-            </p>
-          </div>
-          <div style={{ height: 300 }}>
-            <ResponsiveContainer width="100%" height="100%">
-              <AreaChart
-                data={f.projection}
-                margin={{ top: 5, right: 5, left: 0, bottom: 0 }}
-              >
-                <defs>
-                  <linearGradient
-                    id={chartGradients.green.id}
-                    x1="0"
-                    y1="0"
-                    x2="0"
-                    y2="1"
-                  >
-                    <stop
-                      offset="0%"
-                      stopColor={chartGradients.green.from}
-                      stopOpacity={0.35}
-                    />
-                    <stop
-                      offset="100%"
-                      stopColor={chartGradients.green.to}
-                      stopOpacity={0}
-                    />
-                  </linearGradient>
-                </defs>
-                <CartesianGrid
-                  strokeDasharray="2 3"
-                  stroke={chartColors.border}
-                  vertical={false}
-                />
-                <XAxis dataKey="age" {...chartAxisProps} minTickGap={24} />
-                <YAxis
-                  {...chartAxisProps}
-                  width={65}
-                  tickFormatter={(v: number) =>
-                    v >= 1000 ? `${Math.round(v / 1000)}k` : String(v)
-                  }
-                />
-                <Tooltip
-                  formatter={(v: number, name: string) => [
-                    gbp(v),
-                    name === "projected"
-                      ? "With current savings"
-                      : "With required savings",
-                  ]}
-                  labelFormatter={(age) => `Age ${age}`}
-                  contentStyle={chartTooltipStyle}
-                />
-                <Area
-                  type="monotone"
-                  dataKey="with_required"
-                  stroke={chartColors.muted}
-                  strokeDasharray="4 4"
-                  strokeWidth={1.5}
-                  fill="none"
-                />
-                <Area
-                  type="monotone"
-                  dataKey="projected"
-                  stroke={chartColors.green}
-                  strokeWidth={2.5}
-                  fill={`url(#${chartGradients.green.id})`}
-                />
-                <ReferenceLine
-                  y={f.required_pot}
-                  stroke={chartColors.muted}
-                  strokeDasharray="4 4"
-                  label={{
-                    value: `Needed ${gbp(f.required_pot)}`,
-                    position: "insideTopLeft",
-                    fontSize: 10,
-                    fill: chartColors.muted,
-                  }}
-                />
-              </AreaChart>
-            </ResponsiveContainer>
-          </div>
-        </section>
-      )}
-
-      {/* Assumptions form */}
-      <section className="card p-7 fade-in-3">
-        <h2 className="text-2xl mb-4">
-          Your <em>assumptions</em>
-        </h2>
-        <form
-          className="space-y-4"
-          onSubmit={(e) => {
-            e.preventDefault();
-            save.mutate(draft);
-          }}
-        >
-          <div className="grid sm:grid-cols-2 md:grid-cols-3 gap-3">
-            {field("Date of birth", "birth_date", { type: "date" })}
-            {field("Target retirement age", "target_age")}
-            {field("Target income (£/year, today's money)", "target_income_annual")}
-            {field("Gross salary (£/year)", "salary_annual")}
-            {field("LGPS membership start", "lgps_start", { type: "date" })}
-            {field("LGPS pension age", "lgps_age")}
-            {field("Monthly saving into SIPP/SCAVCs (£)", "monthly_contribution")}
-            {field("Real growth %/year (after inflation)", "growth_pct", {
-              step: "0.1",
-            })}
-            {field("State pension (£/year)", "state_pension_annual")}
-            {field("State pension age", "state_pension_age")}
-            <div className="flex items-end pb-2">
-              <label className="flex items-center gap-2 text-sm">
-                <input
-                  type="checkbox"
-                  checked={draft.include_general_investments ?? false}
-                  onChange={(e) =>
-                    setDraft((d) => ({
-                      ...d,
-                      include_general_investments: e.target.checked,
-                    }))
-                  }
-                />
-                Count non-pension investments too
-              </label>
-            </div>
-          </div>
-          <div className="flex items-center gap-3">
-            <button className="btn-cta" type="submit" disabled={save.isPending}>
-              {save.isPending ? "Saving…" : "Save & recalculate"}
-            </button>
-            {save.isSuccess && (
-              <span className="text-sm text-green">Saved.</span>
-            )}
-            {save.isError && (
-              <span className="text-sm text-danger">Could not save.</span>
-            )}
-          </div>
-        </form>
-        <p className="text-[11px] text-mid mt-4">
-          LGPS is modelled as salary ÷ 49 per service year, payable from LGPS pension
-          age, inflation-linked (today&apos;s money throughout). Taking LGPS early
-          instead would reduce it ~5% per year early — not modelled; the pot bridges to
-          normal age instead. SCAVC = Shared Cost AVCs, where a participating employer
-          pays part of the contribution via salary sacrifice.
-        </p>
+      <section className="grid md:grid-cols-4 gap-4 fade-in-1">
+        <div className="card p-6">
+          <p className="text-[10px] uppercase tracking-widest text-mid mb-2">TMS capital</p>
+          <p className="font-extrabold text-3xl mono">{dashGbp(r?.tms_capital_gbp)}</p>
+        </div>
+        <div className="card p-6">
+          <p className="text-[10px] uppercase tracking-widest text-mid mb-2">This month P&amp;L</p>
+          <p className="font-extrabold text-3xl mono">{dashGbp(r?.this_month_pnl_gbp)}</p>
+          {r && !r.this_month_cashflow_complete && (
+            <p className="text-[11px] text-mid mt-2">Cashflow incomplete — not yet adjusted.</p>
+          )}
+        </div>
+        <div className="card p-6">
+          <p className="text-[10px] uppercase tracking-widest text-mid mb-2">Trailing 6m avg</p>
+          <p className="font-extrabold text-3xl mono">{dashGbp(r?.trailing_6m_avg_gbp)}</p>
+          <p className="text-[11px] text-mid mt-2">
+            {r?.trailing_months_ready ?? 0} of 6 complete months
+          </p>
+        </div>
+        <div className="card p-6">
+          <p className="text-[10px] uppercase tracking-widest text-mid mb-2">Path today</p>
+          <p className="font-extrabold text-3xl mono">{dashGbp(r?.path_target_gbp)}</p>
+          <p className="text-[11px] text-mid mt-2">
+            Off-track below {dashGbp(r?.off_track_below_gbp)} (70%)
+            {r?.on_track == null ? "" : r.on_track ? " · on track" : " · off track"}
+          </p>
+        </div>
       </section>
 
-      {/* Free-form pension notes — same editable panel as Ahead's "Moves to make";
-          the MCP assistant reads this via retirement_forecast and can rewrite it. */}
-      <NotesPanel
-        title="Pension notes & plan"
-        text={notes.data?.text ?? ""}
-        onSave={(t) => saveNotes.mutate(t)}
-        storageKey="retirement-notes-done"
-        placeholder={"# My pension plan\n- [ ] Check whether my employer offers Shared Cost AVCs"}
-        emptyHint="Nothing here yet — add your pension plan with the pencil, or ask your assistant to write it."
-      />
+      {r?.tracker.length ? <TrackerChart asOf={r.as_of} points={r.tracker} /> : null}
+
+      <section className="card overflow-x-auto">
+        <table className="w-full text-sm min-w-[720px]">
+          <thead className="bg-cream">
+            <tr className="text-[11px] uppercase tracking-widest text-mid">
+              <th className="text-left px-4 py-2.5">Book</th>
+              <th className="text-right px-4 py-2.5">Capital</th>
+              <th className="text-right px-4 py-2.5">Equity Δ</th>
+              <th className="text-right px-4 py-2.5">In</th>
+              <th className="text-right px-4 py-2.5">Out</th>
+              <th className="text-right px-4 py-2.5">P&amp;L</th>
+              <th className="text-right px-4 py-2.5">Implied</th>
+              <th className="text-right px-4 py-2.5">Plan</th>
+            </tr>
+          </thead>
+          <tbody>
+            {(r?.books ?? []).map((b) => (
+              <tr key={b.id} className="border-t border-thin">
+                <td className="px-4 py-3">
+                  <Link
+                    to="/valuations/$id"
+                    params={{ id: String(b.id) }}
+                    className="font-medium hover:text-green"
+                  >
+                    {b.name}
+                    <FreshnessPill label={b.freshness?.label} />
+                  </Link>
+                  <p className="text-[11px] text-mid">{b.valuation_date ?? "no valuation"}</p>
+                </td>
+                <td className="px-4 py-3 text-right mono">{dashGbp(b.capital_gbp)}</td>
+                <td className="px-4 py-3 text-right mono">
+                  {dashGbp(b.this_month.equity_change_gbp)}
+                </td>
+                <td className="px-4 py-3 text-right mono">
+                  {dashGbp(b.this_month.contributions_gbp)}
+                </td>
+                <td className="px-4 py-3 text-right mono">
+                  {dashGbp(b.this_month.withdrawals_gbp)}
+                </td>
+                <td className="px-4 py-3 text-right mono font-semibold">
+                  {dashGbp(b.this_month.pnl_gbp)}
+                </td>
+                <td className="px-4 py-3 text-right mono text-mid">
+                  {impliedAnnual(b.this_month.pnl_gbp, b.capital_gbp)}
+                </td>
+                <td className="px-4 py-3 text-right text-mid">{planRate(b.planning_annual_return)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </section>
+
+      {(r?.months ?? []).length > 0 && (
+        <section className="card overflow-x-auto">
+          <p className="text-[11px] uppercase tracking-widest text-mid px-4 pt-4">Months</p>
+          <table className="w-full text-sm min-w-[520px]">
+            <thead>
+              <tr className="text-[11px] uppercase tracking-widest text-mid">
+                <th className="text-left px-4 py-2.5">Month</th>
+                <th className="text-right px-4 py-2.5">Equity Δ</th>
+                <th className="text-right px-4 py-2.5">Net P&amp;L</th>
+                <th className="text-left px-4 py-2.5">Cashflow</th>
+              </tr>
+            </thead>
+            <tbody>
+              {r?.months.map((m) => (
+                <tr key={m.year_month} className="border-t border-thin">
+                  <td className="px-4 py-2.5 mono">{m.year_month}</td>
+                  <td className="px-4 py-2.5 text-right mono">{dashGbp(m.equity_change_gbp)}</td>
+                  <td className="px-4 py-2.5 text-right mono">{dashGbp(m.pnl_gbp)}</td>
+                  <td className="px-4 py-2.5 text-mid text-xs">
+                    {m.cashflow_complete ? "complete" : "incomplete"}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </section>
+      )}
+
+      {r?.notes.length ? (
+        <ul className="text-sm text-mid space-y-1">
+          {r.notes.map((n) => (
+            <li key={n}>· {n}</li>
+          ))}
+        </ul>
+      ) : null}
+
+      <p className="text-xs text-mid">
+        Pot compounding lives on{" "}
+        <Link to="/forecasts" className="text-green">
+          forecasts
+        </Link>
+        . Valuations on{" "}
+        <Link to="/valuations" className="text-green">
+          assets
+        </Link>
+        .
+      </p>
     </div>
+  );
+}
+
+function TrackerChart({
+  asOf,
+  points,
+}: {
+  asOf: string;
+  points: RetirementTrackerPoint[];
+}) {
+  const ticks = points.filter((p) => p.is_checkpoint).map((p) => p.date);
+  const checkpoints = points.filter((p) => p.is_checkpoint);
+
+  return (
+    <section className="card p-6 space-y-6">
+      <div>
+        <h2 className="text-lg font-semibold mb-1">Tracker</h2>
+        <p className="text-[11px] text-mid max-w-2xl">
+          Wiki path from £0 in September 2026 to £9,000 a month by December 2030. Month P&amp;L
+          and the trailing six-month average (the success test) fill in as cashflow months
+          close. Off-track is 70% of the path.
+        </p>
+      </div>
+      <div className="h-80">
+        <ResponsiveContainer width="100%" height="100%">
+          <LineChart data={points} margin={{ top: 8, right: 12, left: 4, bottom: 0 }}>
+            <CartesianGrid strokeDasharray="3 3" stroke="rgba(42,31,26,0.08)" />
+            <XAxis
+              dataKey="date"
+              ticks={ticks}
+              tickFormatter={pathTick}
+              {...chartAxisProps}
+            />
+            <YAxis
+              {...chartAxisProps}
+              tickFormatter={axisGbp}
+              width={52}
+              domain={[
+                (min: number) => Math.min(0, min),
+                (max: number) => Math.max(9000, max),
+              ]}
+            />
+            <Tooltip
+              formatter={tooltipGbp}
+              labelFormatter={(label) => pathTick(String(label))}
+              contentStyle={chartTooltipStyle}
+            />
+            <Legend wrapperStyle={{ fontSize: 12, fontFamily: "Inter" }} />
+            <ReferenceLine
+              x={asOf}
+              stroke={chartColors.ink}
+              strokeDasharray="2 4"
+              label={{ value: "now", fill: chartColors.muted, fontSize: 11, position: "insideTopLeft" }}
+            />
+            <Line
+              type="monotone"
+              dataKey="estimate_gbp"
+              name="Estimate"
+              stroke={chartColors.green}
+              strokeWidth={2}
+              dot={false}
+            />
+            <Line
+              type="monotone"
+              dataKey="off_track_below_gbp"
+              name="Off-track (70%)"
+              stroke={chartColors.muted}
+              strokeDasharray="4 4"
+              strokeWidth={1.5}
+              dot={false}
+            />
+            <Line
+              type="monotone"
+              dataKey="month_pnl_gbp"
+              name="Month P&L"
+              stroke={chartColors.orange}
+              strokeWidth={2}
+              connectNulls={false}
+              dot={{ r: 3, fill: chartColors.orange }}
+            />
+            <Line
+              type="monotone"
+              dataKey="trailing_6m_gbp"
+              name="Trailing 6m"
+              stroke={chartColors.ink}
+              strokeWidth={2}
+              connectNulls={false}
+              dot={{ r: 3, fill: chartColors.ink }}
+            />
+          </LineChart>
+        </ResponsiveContainer>
+      </div>
+      <div className="overflow-x-auto">
+        <p className="text-[11px] uppercase tracking-widest text-mid mb-2">Checkpoints</p>
+        <table className="w-full text-sm min-w-[640px]">
+          <thead>
+            <tr className="text-[11px] uppercase tracking-widest text-mid">
+              <th className="text-left py-2 pr-4">When</th>
+              <th className="text-right py-2 px-4">Estimate</th>
+              <th className="text-right py-2 px-4">Off-track below</th>
+              <th className="text-right py-2 px-4">Month P&amp;L</th>
+              <th className="text-right py-2 pl-4">Trailing 6m</th>
+            </tr>
+          </thead>
+          <tbody>
+            {checkpoints.map((p) => (
+              <tr key={p.date} className="border-t border-thin">
+                <td className="py-2 pr-4 mono text-xs">{p.date}</td>
+                <td className="py-2 px-4 text-right mono">{formatGbp(p.estimate_gbp)}</td>
+                <td className="py-2 px-4 text-right mono text-mid">
+                  {formatGbp(p.off_track_below_gbp)}
+                </td>
+                <td className="py-2 px-4 text-right mono">{dashGbp(p.month_pnl_gbp)}</td>
+                <td className="py-2 pl-4 text-right mono">{dashGbp(p.trailing_6m_gbp)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
   );
 }

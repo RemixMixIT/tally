@@ -22,6 +22,15 @@ services:
       - "127.0.0.1:3001:3001"
     volumes:
       - tally-data:/app/data
+      # Batty CSV + Vanquis / Capital on Tap PDFs copied here by host rclone
+      # (scripts/sync-tally-valuation-feed.sh, scripts/sync-tally-vanquis-statements.sh,
+      #  scripts/sync-tally-capital-on-tap-statements.sh).
+      # Dropbox drop → inbound; OneDrive is the archive after import.
+      - ./data/inbound:/app/inbound:ro
+      # Mailbox refresh token (sealed) and its key. Not state.db, not an env value.
+      - /home/john/apps/tally-secrets/ms365:/run/secrets/ms365-tally
+      # Contract-scoped Stasis token file. The container reads it; it is not an env value.
+      - /etc/stasis/grok-tally.env:/run/secrets/stasis-tally/token:ro
     env_file:
       - .env
     healthcheck:
@@ -30,12 +39,23 @@ services:
       timeout: 5s
       start_period: 15s
       retries: 3
-    mem_limit: 200m
+    # Local receipt OCR (tesseract) needs more than the API's idle footprint.
+    mem_limit: 512m
     # Runtime hardening — drop all Linux capabilities and forbid privilege escalation.
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    networks:
+      - default
+      - immich
 
 volumes:
   tally-data:
+
+# Immich is published on the host loopback only. The receipt poller reaches it
+# by container name on Immich's network: TALLY_IMMICH_BASE_URL=http://immich_server:2283
+networks:
+  immich:
+    name: immich_default
+    external: true

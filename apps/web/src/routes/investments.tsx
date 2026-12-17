@@ -9,10 +9,20 @@ import {
   TrendingUp,
   TrendingDown,
 } from "lucide-react";
-import { api } from "@/lib/api";
-import { formatMoney } from "@/lib/format";
+import { api, type ApiError } from "@/lib/api";
+import { formatGbp, formatMoney } from "@/lib/format";
+import { holdingCostGbp, isCashHolding } from "@/lib/finance";
+import { invalidatePortfolio } from "@/lib/portfolio-queries";
 import { SymbolCombobox, type SymbolHit } from "@/components/SymbolCombobox";
 import { PortfolioChart } from "@/components/PortfolioChart";
+import type { ItemHolding, RegisterHoldingGroup } from "@/types/api";
+import { FreshnessPill } from "@/components/FreshnessPill";
+import {
+  brokerFlagLabel,
+  headlineCount,
+  itemFlagLabel,
+  type StaleHoldingsSummary,
+} from "@/lib/staleHoldings";
 
 export const Route = createFileRoute("/investments")({ component: InvestmentsPage });
 
@@ -61,6 +71,15 @@ function InvestmentsPage() {
     queryKey: ["holdings"],
     queryFn: () => api.get<{ holdings: EnrichedHolding[] }>("/api/holdings"),
   });
+  const register = useQuery({
+    queryKey: ["register-holdings"],
+    queryFn: () => api.get<{ groups: RegisterHoldingGroup[] }>("/api/register-holdings"),
+  });
+  const stale = useQuery({
+    queryKey: ["stale-holdings"],
+    queryFn: () => api.get<StaleHoldingsSummary>("/api/stale-holdings"),
+  });
+  const staleCount = headlineCount(stale.data);
   const netWorth = useQuery({
     queryKey: ["holdings-net-worth"],
     queryFn: () =>
@@ -76,23 +95,40 @@ function InvestmentsPage() {
   const syncQuotes = useMutation({
     mutationFn: () =>
       api.post<{ symbols: number; fetched: number }>("/api/holdings/sync-quotes"),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["holdings"] });
-      qc.invalidateQueries({ queryKey: ["holdings-net-worth"] });
-    },
+    onSuccess: () => invalidatePortfolio(qc),
   });
 
   const [showAddBroker, setShowAddBroker] = useState(false);
   const [showAddHolding, setShowAddHolding] = useState(false);
   const [chartKind, setChartKind] = useState<"all" | "general" | "sipp">("all");
 
-  // Totals arrive from the backend already converted to GBP (FX + pence handled
-  // server-side), so they always render in pounds regardless of holding currencies.
-  const market = netWorth.data?.holdings_market_value ?? 0;
-  const cost = netWorth.data?.holdings_cost_basis ?? 0;
-  const gain = netWorth.data?.holdings_unrealised_gain ?? 0;
+  const registerHoldings = (register.data?.groups ?? []).flatMap((g) =>
+    g.holdings.map((h) => ({ group: g, holding: h }))
+  );
+  const registerMarket = (register.data?.groups ?? []).reduce(
+    (s, g) => s + g.total_gbp,
+    0
+  );
+  const registerCost = registerHoldings.reduce((s, row) => {
+    const c = holdingCostGbp(row.holding);
+    return s + (c ?? 0);
+  }, 0);
+  // Broker totals arrive from the backend already converted to GBP. Register
+  // holdings are GBP-reported and are added on top; they are not in that book.
+  const market = (netWorth.data?.holdings_market_value ?? 0) + registerMarket;
+  const cost = (netWorth.data?.holdings_cost_basis ?? 0) + registerCost;
+  const gain = market - cost;
   const gainPct = cost > 0 ? (gain / cost) * 100 : 0;
   const positive = gain >= 0;
+  const brokerList = holdings.data?.holdings ?? [];
+  const hasBrokerHoldings = brokerList.length > 0;
+  const hasRegisterHoldings = registerHoldings.length > 0;
+  const dominantCurrency = (() => {
+    if (hasRegisterHoldings) return "GBP";
+    if (brokerList.length === 0) return undefined;
+    const ccys = new Set(brokerList.map((x) => x.holding.currency));
+    return ccys.size === 1 ? brokerList[0].holding.currency : undefined;
+  })();
 
   return (
     <div className="p-8 md:p-12 space-y-8 max-w-[1280px]">
@@ -102,8 +138,15 @@ function InvestmentsPage() {
             <em>Investments</em>
           </h1>
           <p className="text-mid text-sm">
-            Manual holdings across all your brokers.
+            Broker activity plus register holdings. SIPP positions come from the
+            Batty feed and are not copied into the broker book, so net worth
+            counts them once.
           </p>
+          {staleCount != null && (
+            <p className="text-sm mt-3">
+              <span className="font-semibold">{staleCount} stale</span>
+            </p>
+          )}
         </div>
         <button
           className="btn-secondary"
@@ -168,7 +211,8 @@ function InvestmentsPage() {
         </div>
       </section>
 
-      {/* Portfolio history chart */}
+      {/* Portfolio history chart — Yahoo only knows broker activity. */}
+      {hasBrokerHoldings && (
       <section className="card p-7 fade-in-2">
         <div className="flex items-baseline justify-between mb-4">
           <h2 className="text-2xl">
@@ -210,6 +254,7 @@ function InvestmentsPage() {
           kind={chartKind === "all" ? undefined : chartKind}
         />
       </section>
+      )}
 
       {/* Brokers list */}
       <section className="fade-in-3">
@@ -225,9 +270,20 @@ function InvestmentsPage() {
         {showAddBroker && <AddBrokerForm onDone={() => setShowAddBroker(false)} />}
         <div className="grid sm:grid-cols-2 md:grid-cols-3 gap-3">
           {brokers.data?.brokers.map((b) => (
-            <BrokerCard key={b.id} broker={b} />
+            <BrokerCard
+              key={b.id}
+              broker={b}
+              flag={brokerFlagLabel(stale.data, b.id)}
+            />
           ))}
-          {!brokers.data?.brokers.length && (
+          {(register.data?.groups ?? []).map((g) => (
+            <RegisterAccountCard
+              key={`reg-${g.item.id}`}
+              group={g}
+              flag={itemFlagLabel(stale.data, g.item.id)}
+            />
+          ))}
+          {!brokers.data?.brokers.length && !hasRegisterHoldings && (
             <p className="text-sm text-mid col-span-full">
               No brokers yet. Add Lightyear or AJ Bell to get started.
             </p>
@@ -252,17 +308,51 @@ function InvestmentsPage() {
             onDone={() => setShowAddHolding(false)}
           />
         )}
+        {registerHoldings.length > 0 && (
+          <div className="mb-4">
+            <p className="text-[11px] uppercase tracking-widest text-mid font-semibold mb-2 mt-2">
+              Register
+              <span className="ml-2 normal-case tracking-normal font-normal">
+                {formatGbp(registerMarket)}
+              </span>
+            </p>
+            <div className="card overflow-hidden">
+              <table className="w-full text-sm">
+                <thead className="bg-cream">
+                  <tr className="text-[11px] uppercase tracking-widest text-mid">
+                    <th className="text-left px-4 py-2.5">Symbol</th>
+                    <th className="text-left px-4 py-2.5">Account</th>
+                    <th className="text-left px-4 py-2.5">Quantity</th>
+                    <th className="text-right px-4 py-2.5">Avg cost</th>
+                    <th className="text-right px-4 py-2.5">Price</th>
+                    <th className="text-right px-4 py-2.5">Value</th>
+                    <th className="text-right px-4 py-2.5">P&L</th>
+                    <th className="px-4 py-2.5"></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {registerHoldings.map(({ group, holding }) => (
+                    <RegisterHoldingRow
+                      key={`reg-${holding.id}`}
+                      itemId={group.item.id}
+                      account={group.item.name}
+                      h={holding}
+                    />
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
         {(() => {
-          const all = holdings.data?.holdings ?? [];
-          const pension = all.filter((h) => h.broker_kind === "sipp");
-          const general = all.filter((h) => h.broker_kind !== "sipp");
-          // Pension only gets its own section once it exists; until then, one table.
+          const pension = brokerList.filter((h) => h.broker_kind === "sipp");
+          const general = brokerList.filter((h) => h.broker_kind !== "sipp");
           const groups = pension.length
             ? [
                 { label: "Investments", rows: general },
                 { label: "Pension (SIPP)", rows: pension },
               ]
-            : [{ label: null, rows: all }];
+            : [{ label: null as string | null, rows: brokerList }];
           return groups.map(({ label, rows }) => (
             <div key={label ?? "all"} className="mb-4">
               {label && (
@@ -277,7 +367,42 @@ function InvestmentsPage() {
                   </span>
                 </p>
               )}
-              <HoldingsTable rows={rows} />
+              <div className="card overflow-hidden">
+                <table className="w-full text-sm">
+                  <thead className="bg-cream">
+                    <tr className="text-[11px] uppercase tracking-widest text-mid">
+                      <th className="text-left px-4 py-2.5">Symbol</th>
+                      <th className="text-left px-4 py-2.5">Account</th>
+                      <th className="text-left px-4 py-2.5">Quantity</th>
+                      <th className="text-right px-4 py-2.5">Avg cost</th>
+                      <th className="text-right px-4 py-2.5">Price</th>
+                      <th className="text-right px-4 py-2.5">Value</th>
+                      <th className="text-right px-4 py-2.5">P&L</th>
+                      <th className="px-4 py-2.5"></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {rows.map((h) => (
+                      <HoldingRow
+                        key={`brk-${h.holding.id}`}
+                        h={h}
+                        account={
+                          brokers.data?.brokers.find((b) => b.id === h.holding.broker_id)
+                            ?.name ?? "Broker"
+                        }
+                      />
+                    ))}
+                    {!rows.length && !hasRegisterHoldings && (
+                      <tr>
+                        <td colSpan={8} className="px-4 py-8 text-center text-mid">
+                          No holdings yet. SIPP positions appear here after the Batty
+                          feed import, or add broker activity above.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
             </div>
           ));
         })()}
@@ -286,54 +411,53 @@ function InvestmentsPage() {
   );
 }
 
-function HoldingsTable({ rows }: { rows: EnrichedHolding[] }) {
+function RegisterAccountCard({
+  group,
+  flag,
+}: {
+  group: RegisterHoldingGroup;
+  flag: string | null;
+}) {
+  const navigate = useNavigate();
   return (
-    <div className="card overflow-hidden">
-      <table className="w-full text-sm">
-        <thead className="bg-cream">
-          <tr className="text-[11px] uppercase tracking-widest text-mid">
-            <th className="text-left px-4 py-2.5">Symbol</th>
-            <th className="text-left px-4 py-2.5">Quantity</th>
-            <th className="text-right px-4 py-2.5">Avg cost</th>
-            <th className="text-right px-4 py-2.5">Price</th>
-            <th className="text-right px-4 py-2.5">Value</th>
-            <th className="text-right px-4 py-2.5">P&L</th>
-            <th className="px-4 py-2.5"></th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((h) => (
-            <HoldingRow key={h.holding.id} h={h} />
-          ))}
-          {!rows.length && (
-            <tr>
-              <td colSpan={7} className="px-4 py-8 text-center text-mid">
-                No holdings yet. Add one above.
-              </td>
-            </tr>
-          )}
-        </tbody>
-      </table>
-    </div>
+    <button
+      type="button"
+      className="card p-4 text-left hover:bg-cream/60"
+      onClick={() =>
+        navigate({
+          to: "/valuations/$id",
+          params: { id: group.item.id.toString() },
+        })
+      }
+    >
+      <p className="font-extrabold tracking-tight">
+        {group.item.name}
+        <FreshnessPill label={flag} />
+      </p>
+      <p className="text-[10px] uppercase tracking-widest text-mid mt-1">
+        {group.item.item_type} · Batty feed
+      </p>
+      <p className="mono text-sm mt-2">{formatGbp(group.total_gbp)}</p>
+    </button>
   );
 }
 
-function BrokerCard({ broker }: { broker: Broker }) {
+function BrokerCard({ broker, flag }: { broker: Broker; flag: string | null }) {
   const qc = useQueryClient();
   const del = useMutation({
     mutationFn: () => api.delete(`/api/brokers/${broker.id}`),
-    // Deleting a broker cascades to its holdings, so every derived view is stale.
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["brokers"] });
-      qc.invalidateQueries({ queryKey: ["holdings"] });
-      qc.invalidateQueries({ queryKey: ["holdings-net-worth"] });
-      qc.invalidateQueries({ queryKey: ["portfolio-history"] });
+      invalidatePortfolio(qc);
     },
   });
   return (
     <div className="card p-4 flex items-center justify-between">
       <div>
-        <p className="font-extrabold tracking-tight">{broker.name}</p>
+        <p className="font-extrabold tracking-tight">
+          {broker.name}
+          <FreshnessPill label={flag} />
+        </p>
         <p className="text-[10px] uppercase tracking-widest text-mid mt-1">
           {broker.kind} · {broker.currency}
         </p>
@@ -430,10 +554,11 @@ function AddActivityForm({ brokers, onDone }: { brokers: Broker[]; onDone: () =>
   const [fee, setFee] = useState("");
   const [currency, setCurrency] = useState("GBP");
   const [notes, setNotes] = useState("");
+  const [error, setError] = useState<string | null>(null);
 
   const create = useMutation({
-    mutationFn: () =>
-      api.post<{ id: number; holding_id: number }>("/api/activities", {
+    mutationFn: async () => {
+      await api.post<{ id: number; holding_id: number }>("/api/activities", {
         broker_id: brokerId,
         symbol: symbol.toUpperCase().trim(),
         name: resolvedName,
@@ -444,13 +569,11 @@ function AddActivityForm({ brokers, onDone }: { brokers: Broker[]; onDone: () =>
         fee: fee ? parseFloat(fee) : 0,
         currency,
         notes: notes || null,
-      }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["holdings"] });
-      qc.invalidateQueries({ queryKey: ["holdings-net-worth"] });
-      qc.invalidateQueries({ queryKey: ["portfolio-history"] });
-      onDone();
+      });
+      await invalidatePortfolio(qc);
     },
+    onSuccess: onDone,
+    onError: (e: ApiError) => setError(e.message),
   });
 
   function onSymbolPick(sym: string, hit?: SymbolHit) {
@@ -472,7 +595,9 @@ function AddActivityForm({ brokers, onDone }: { brokers: Broker[]; onDone: () =>
       className="card p-5 space-y-3 mb-4"
       onSubmit={(e) => {
         e.preventDefault();
-        if (canSubmit) create.mutate();
+        if (!canSubmit) return;
+        setError(null);
+        create.mutate();
       }}
     >
       <div className="grid sm:grid-cols-2 gap-3">
@@ -590,13 +715,14 @@ function AddActivityForm({ brokers, onDone }: { brokers: Broker[]; onDone: () =>
           />
         </div>
       </div>
+      {error && <p className="text-sm text-danger">{error}</p>}
       <div className="flex gap-2 pt-1">
         <button
           className="btn-cta"
           type="submit"
           disabled={create.isPending || !canSubmit}
         >
-          Record {type.toLowerCase()}
+          {create.isPending ? "Recording…" : `Record ${type.toLowerCase()}`}
         </button>
         <button type="button" className="btn-ghost" onClick={onDone}>
           Cancel
@@ -606,16 +732,12 @@ function AddActivityForm({ brokers, onDone }: { brokers: Broker[]; onDone: () =>
   );
 }
 
-function HoldingRow({ h }: { h: EnrichedHolding }) {
+function HoldingRow({ h, account }: { h: EnrichedHolding; account: string }) {
   const qc = useQueryClient();
   const navigate = useNavigate();
   const del = useMutation({
     mutationFn: () => api.delete(`/api/holdings/${h.holding.id}`),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["holdings"] });
-      qc.invalidateQueries({ queryKey: ["holdings-net-worth"] });
-      qc.invalidateQueries({ queryKey: ["portfolio-history"] });
-    },
+    onSuccess: () => invalidatePortfolio(qc),
   });
   const open = () =>
     navigate({ to: "/investments/$id", params: { id: h.holding.id.toString() } });
@@ -631,6 +753,7 @@ function HoldingRow({ h }: { h: EnrichedHolding }) {
           {h.company_name || h.holding.name || ""}
         </p>
       </td>
+      <td className="px-4 py-3 text-[11px] text-mid">{account}</td>
       <td className="px-4 py-3 mono">{h.holding.quantity}</td>
       <td className="px-4 py-3 mono text-right text-mid">
         {h.holding.avg_cost_per_unit != null
@@ -709,6 +832,87 @@ function HoldingRow({ h }: { h: EnrichedHolding }) {
           title="Delete holding"
         >
           <Trash2 className="size-3.5" />
+        </button>
+      </td>
+    </tr>
+  );
+}
+
+function RegisterHoldingRow({
+  itemId,
+  account,
+  h,
+}: {
+  itemId: number;
+  account: string;
+  h: ItemHolding;
+}) {
+  const navigate = useNavigate();
+  const open = () =>
+    navigate({ to: "/valuations/$id", params: { id: itemId.toString() } });
+  const costGbp = holdingCostGbp(h);
+  const cash = isCashHolding(h);
+  const gain = cash || costGbp == null ? null : h.gbp_value - costGbp;
+  const gainPct = costGbp && costGbp > 0 && gain != null ? (gain / costGbp) * 100 : null;
+  const positive = (gain ?? 0) >= 0;
+  const symbol = h.ticker_or_identifier || h.holding_name;
+  return (
+    <tr
+      className="border-t border-thin hover:bg-cream/60 cursor-pointer"
+      onClick={open}
+    >
+      <td className="px-4 py-3">
+        <p className="mono font-semibold">{symbol}</p>
+        <p className="text-[11px] text-mid mt-0.5 truncate max-w-[180px]">
+          {h.holding_name}
+        </p>
+      </td>
+      <td className="px-4 py-3 text-[11px] text-mid">{account}</td>
+      <td className="px-4 py-3 mono">{h.units ?? "—"}</td>
+      <td className="px-4 py-3 mono text-right text-mid">
+        {cash
+          ? "—"
+          : h.cost_basis != null && h.units
+            ? (h.cost_basis / h.units).toFixed(2)
+            : h.cost_basis != null
+              ? h.cost_basis.toFixed(2)
+              : "—"}
+      </td>
+      <td className="px-4 py-3 mono text-right">
+        {h.price != null ? h.price.toFixed(2) : "—"}
+      </td>
+      <td className="px-4 py-3 mono text-right">{formatGbp(h.gbp_value)}</td>
+      <td className="px-4 py-3 mono text-right">
+        {gain != null ? (
+          <span
+            className={`inline-flex items-center gap-1 ${
+              positive ? "text-green" : "text-danger"
+            }`}
+          >
+            {positive ? (
+              <TrendingUp className="size-3" />
+            ) : (
+              <TrendingDown className="size-3" />
+            )}
+            {positive ? "+" : "−"}
+            {formatGbp(Math.abs(gain))}
+            {gainPct != null && (
+              <span className="text-[10px] text-mid">({gainPct.toFixed(1)}%)</span>
+            )}
+          </span>
+        ) : (
+          <span className="text-mid">—</span>
+        )}
+      </td>
+      <td className="px-4 py-3 text-right whitespace-nowrap">
+        <button
+          className="btn-secondary text-xs"
+          onClick={(e) => {
+            e.stopPropagation();
+            open();
+          }}
+        >
+          Open <ChevronRight className="size-3.5" />
         </button>
       </td>
     </tr>

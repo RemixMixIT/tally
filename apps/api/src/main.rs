@@ -1,31 +1,61 @@
 //! tally — self-hosted personal finance OS.
 //! Multi-bank UK Open Banking sync (TrueLayer + Plaid) → local SQLite → TanStack web UI.
 
+mod access;
+mod account_types;
+mod audit_chain;
 mod ai;
 mod auth;
 mod auth_backend;
+mod bill_match;
+mod capital_on_tap;
+mod claim_packs;
+mod claims;
+mod trip_claims;
 mod clients;
 mod crypto;
 mod db;
+mod director;
+mod doc_store;
+mod filing;
+mod pdf_sign;
+mod expenditure;
+mod finance;
+mod finance_store;
+mod eml;
 mod fx;
 mod importer;
+mod intake_consumer;
+mod journals;
+mod learn;
+mod mail_safe;
 mod networth;
+mod outlook_adapter;
 mod middleware;
 mod migrate;
 mod models;
 mod notifier;
 mod oidc;
+mod pairs;
+mod queeg_sso;
 mod ratelimit;
+mod receipt;
 mod recurrence;
+mod retirement;
 mod routes;
 mod rules;
 mod scheduler;
+mod stale_holdings;
 mod session_store;
+mod tide_csv;
+mod valuation_feed;
+mod vanquis;
 
 use crate::clients::truelayer::TrueLayerClient;
 use crate::crypto::Crypto;
 use crate::db::Db;
 use crate::notifier::Notifier;
+use crate::session_store::LibsqlSessionStore;
 use anyhow::{Context, Result};
 use axum::http::{header, HeaderValue};
 use axum_login::AuthManagerLayerBuilder;
@@ -36,7 +66,6 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::TraceLayer;
 use tower_sessions::cookie::SameSite;
 use tower_sessions::{Expiry, SessionManagerLayer};
-use crate::session_store::LibsqlSessionStore;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Clone)]
@@ -51,11 +80,17 @@ pub struct AppState {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // One-off command. Not a route. Returns before the server, and before any secret env is loaded.
+    if std::env::args().nth(1).as_deref() == Some("tide-csv-import") {
+        return tide_csv::cli().await;
+    }
+
     let _ = dotenvy::dotenv();
 
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,tally=debug")),
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("info,tally=debug")),
         )
         .with_target(false)
         .compact()
@@ -73,12 +108,14 @@ async fn main() -> Result<()> {
         env::var("TALLY_TRUELAYER_CLIENT_ID").context("TALLY_TRUELAYER_CLIENT_ID must be set")?;
     let tl_client_secret = env::var("TALLY_TRUELAYER_CLIENT_SECRET")
         .context("TALLY_TRUELAYER_CLIENT_SECRET must be set")?;
-    let tl_redirect_base = env::var("TALLY_REDIRECT_URI_BASE").unwrap_or_else(|_| {
-        format!("http://localhost:{port}/auth")
-    });
+    let tl_redirect_base = env::var("TALLY_REDIRECT_URI_BASE")
+        .unwrap_or_else(|_| format!("http://localhost:{port}/auth"));
 
     let crypto = Crypto::from_env()?;
     let db = Db::connect(&database_url, crypto).await?;
+    if let Err(err) = audit_chain::check_and_record(&db.conn).await {
+        tracing::error!("audit chain check failed: {err:#}");
+    }
 
     // Session store + axum-login auth layer (replaces the hand-rolled `sessions` table).
     // Backed by the same libsql connection as the rest of the app.
@@ -174,7 +211,7 @@ async fn main() -> Result<()> {
                  img-src 'self' data:; \
                  style-src 'self' 'unsafe-inline'; \
                  script-src 'self'; \
-                 connect-src 'self'; \
+                 connect-src *; \
                  font-src 'self' data:; \
                  base-uri 'self'; \
                  form-action 'self' https://*.truelayer.com; \

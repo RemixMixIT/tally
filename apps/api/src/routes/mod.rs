@@ -10,7 +10,7 @@ pub mod oauth;
 
 use crate::AppState;
 use axum::extract::DefaultBodyLimit;
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::Router;
 use std::sync::Arc;
 use tower_http::services::ServeDir;
@@ -24,14 +24,42 @@ pub fn router(state: Arc<AppState>) -> Router {
 
     // Authenticated JSON API.
     let api_routes = Router::new()
-        .route("/accounts", get(api::accounts::list))
+        .route("/accounts", get(api::accounts::list).post(api::accounts::create))
         .route("/accounts/{id}", patch(api::accounts::patch))
         .route("/consents/{id}/rename", patch(consents::rename))
         .route("/transactions", get(api::transactions::list))
         .route("/transactions/summary", get(api::transactions::spending_summary))
         .route(
+            "/transactions/review",
+            get(api::transactions::review),
+        )
+        .route(
+            "/transactions/apply-learned",
+            post(api::transactions::apply_learned),
+        )
+        .route(
+            "/transactions/transfers",
+            get(api::transactions::transfers),
+        )
+        .route(
             "/transactions/{id}",
             get(api::transactions::get_one).patch(api::transactions::patch),
+        )
+        .route(
+            "/transactions/{id}/pair-suggestions",
+            get(api::transactions::pair_suggestions),
+        )
+        .route(
+            "/transactions/{id}/pair",
+            post(api::transactions::pair).delete(api::transactions::unpair),
+        )
+        .route(
+            "/transactions/{id}/unmatchable",
+            post(api::transactions::mark_unmatchable).delete(api::transactions::clear_unmatchable),
+        )
+        .route(
+            "/transactions/{id}/await",
+            delete(api::transactions::clear_await),
         )
         .route(
             "/categories",
@@ -87,6 +115,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/bills", get(api::bills::list).post(api::bills::create))
         .route("/bills/upcoming", get(api::bills::upcoming))
+        .route("/bills/amount-exceptions", get(api::bills::amount_exceptions))
+        .route("/bills/confirm-match", post(api::bills::confirm_match))
+        .route("/bills/funding", get(api::bills::funding))
         .route(
             "/bills/{id}",
             patch(api::bills::update).delete(api::bills::delete),
@@ -143,15 +174,15 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/holdings/net-worth", get(api::holdings::net_worth))
         .route(
-            "/retirement",
+            "/retirement-forecast",
             get(api::retirement::get).put(api::retirement::put),
         )
         .route(
-            "/retirement/notes",
+            "/retirement-forecast/notes",
             get(api::retirement::get_notes).put(api::retirement::put_notes),
         )
         .route(
-            "/net-worth/history",
+            "/net-worth/daily",
             get(api::retirement::net_worth_history),
         )
         .route(
@@ -163,6 +194,155 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/activities/{id}",
             patch(api::holdings::update_activity).delete(api::holdings::delete_activity),
         )
+        // Manual assets/liabilities (0014). Distinct from /holdings (broker/Yahoo).
+        .route(
+            "/financial-items",
+            get(api::finance::list_items).post(api::finance::create_item),
+        )
+        .route(
+            "/financial-items/{id}",
+            get(api::finance::get_item)
+                .put(api::finance::update_item)
+                .delete(api::finance::delete_item),
+        )
+        .route(
+            "/financial-items/{id}/valuations",
+            get(api::finance::list_valuations).post(api::finance::create_valuation),
+        )
+        .route("/valuations/{id}", put(api::finance::update_valuation))
+        .route(
+            "/financial-items/{id}/holdings",
+            get(api::finance::list_item_holdings).post(api::finance::create_item_holding),
+        )
+        .route(
+            "/register-holdings",
+            get(api::finance::list_register_holdings),
+        )
+        .route(
+            "/item-holdings/{id}",
+            put(api::finance::update_item_holding).delete(api::finance::delete_item_holding),
+        )
+        .route(
+            "/properties/{id}",
+            get(api::finance::get_property).put(api::finance::put_property),
+        )
+        .route(
+            "/mortgages/{id}",
+            get(api::finance::get_mortgage).put(api::finance::put_mortgage),
+        )
+        .route("/receivables/{id}", put(api::finance::put_receivable))
+        .route(
+            "/forecasts",
+            get(api::finance::list_forecasts).post(api::finance::create_forecast),
+        )
+        .route(
+            "/forecasts/{id}",
+            put(api::finance::update_forecast).delete(api::finance::delete_forecast),
+        )
+        .route(
+            "/director-payments",
+            get(api::director::list).put(api::director::set),
+        )
+        .route(
+            "/pending-receipts",
+            get(api::claims::list),
+        )
+        .route(
+            "/pending-receipts/{id}",
+            patch(api::claims::patch),
+        )
+        .route(
+            "/pending-receipts/{id}/details",
+            put(api::receipt_details::save),
+        )
+        .route(
+            "/pending-receipts/{id}/unlink",
+            post(api::receipt_details::unlink),
+        )
+        .route(
+            "/pending-receipts/{id}/image",
+            get(api::receipt_details::image),
+        )
+        .route(
+            "/pending-receipts/{id}/full",
+            get(api::receipt_details::full),
+        )
+        .route(
+            "/pending-receipts/{id}/files/{file_id}",
+            get(api::receipt_details::file),
+        )
+        .route(
+            "/pending-receipts/{id}/not-a-receipt",
+            post(api::receipt_details::not_a_receipt),
+        )
+        .route("/email-receipts", get(api::receipt_details::email_health))
+        .route(
+            "/email-receipts/poll",
+            post(api::receipt_details::email_poll),
+        )
+        .route(
+            "/claim-packs",
+            get(api::claims::list_packs).post(api::claims::generate),
+        )
+        .route(
+            "/claim-clients",
+            get(api::trip_claims::list_clients).post(api::trip_claims::create_client),
+        )
+        .route(
+            "/claim-clients/{id}",
+            put(api::trip_claims::update_client),
+        )
+        .route(
+            "/claims/trip-candidates",
+            get(api::trip_claims::candidates),
+        )
+        .route("/claim-packs/trip", post(api::trip_claims::create_trip))
+        .route(
+            "/claim-packs/{id}",
+            get(api::claims::show_pack)
+                .put(api::trip_claims::update_trip)
+                .delete(api::trip_claims::delete_trip),
+        )
+        .route(
+            "/claim-packs/{id}/finalise",
+            post(api::trip_claims::finalise),
+        )
+        .route(
+            "/claim-packs/{id}/evidence.zip",
+            get(api::trip_claims::evidence_zip),
+        )
+        .route(
+            "/manual-expenses",
+            get(api::manual_expenses::list).post(api::manual_expenses::create),
+        )
+        .route(
+            "/manual-expenses/{id}",
+            put(api::manual_expenses::update),
+        )
+        .route(
+            "/manual-expenses/{id}/void",
+            post(api::manual_expenses::void),
+        )
+        .route("/expenditure", get(api::expenditure::summary))
+        .route("/net-worth", get(api::finance::net_worth))
+        .route("/net-worth/history", get(api::finance::net_worth_history))
+        .route(
+            "/net-worth/explanation",
+            get(api::finance::net_worth_explanation),
+        )
+        .route("/retirement", get(api::finance::retirement))
+        .route(
+            "/stale-holdings",
+            get(api::finance::stale_holdings).patch(api::finance::update_stale_holdings),
+        )
+        .route(
+            "/valuation-feed/import",
+            post(api::finance::import_valuation_feed),
+        )
+        .route("/vanquis/import", post(api::vanquis::import))
+        .route("/capital-on-tap/import", post(api::capital_on_tap::import))
+        .nest("/documents", api::documents::router(state.clone()))
+        .nest("/journals", api::journals::router(state.clone()))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::middleware::require_auth,
@@ -223,6 +403,15 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(oauth::protected_resource_metadata),
         )
         .route("/healthz", get(healthz::healthz))
+        .route("/internal/vanquis/import", post(api::vanquis::import_loopback))
+        .route(
+            "/internal/capital-on-tap/import",
+            post(api::capital_on_tap::import_loopback),
+        )
+        .route(
+            "/internal/apply-learned",
+            post(api::transactions::apply_learned_loopback),
+        )
         .nest("/auth", auth_routes)
         .nest("/api", api_routes)
         .nest_service("/static", ServeDir::new("static"))

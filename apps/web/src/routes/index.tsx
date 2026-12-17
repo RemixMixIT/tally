@@ -1,9 +1,14 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
-import { formatMoney, relativeTime } from "@/lib/format";
+import { formatMoney, formatGbp, formatDate, relativeTime, displayPayee } from "@/lib/format";
+import { accountTypeLabel } from "@/lib/account-types";
 import type { Consent } from "@/types/api";
 import { PortfolioChart } from "@/components/PortfolioChart";
+import { holdingCostGbp } from "@/lib/finance";
+import { headlineCount, STALE_LIST_ROUTE, type StaleHoldingsSummary } from "@/lib/staleHoldings";
+import { transferCategoryIds } from "@/lib/categories";
+import type { RegisterHoldingGroup } from "@/types/api";
 import { NetWorthCard } from "@/components/NetWorthCard";
 import { SafeToSpend } from "@/components/SafeToSpend";
 import {
@@ -15,6 +20,8 @@ import {
 import type {
   Account,
   Bill,
+  Category,
+  FundingForecast,
   TransactionsListResponse,
 } from "@/types/api";
 import {
@@ -60,6 +67,22 @@ function Dashboard() {
     queryKey: ["bills", "all"],
     queryFn: () => api.get<{ bills: Bill[] }>("/api/bills"),
   });
+  const smileAccount = (accounts.data?.accounts ?? []).find((a) => {
+    const label = (a.custom_display_name || a.display_name).toLowerCase();
+    return label.includes("smile");
+  });
+  const smileFunding = useQuery({
+    queryKey: ["bills", "funding", smileAccount?.id],
+    queryFn: () =>
+      api.get<FundingForecast>(
+        `/api/bills/funding?account_id=${smileAccount!.id}`,
+      ),
+    enabled: smileAccount != null,
+  });
+  const categories = useQuery({
+    queryKey: ["categories"],
+    queryFn: () => api.get<{ categories: Category[] }>("/api/categories"),
+  });
   const netWorth = useQuery({
     queryKey: ["holdings-net-worth"],
     queryFn: () =>
@@ -69,21 +92,54 @@ function Dashboard() {
         holdings_unrealised_gain: number;
       }>("/api/holdings/net-worth"),
   });
+  const register = useQuery({
+    queryKey: ["register-holdings"],
+    queryFn: () => api.get<{ groups: RegisterHoldingGroup[] }>("/api/register-holdings"),
+  });
+  const financeNetWorth = useQuery({
+    queryKey: ["net-worth"],
+    queryFn: () =>
+      api.get<{
+        net_worth: {
+          net_worth_gbp: number;
+          assets_gbp: number;
+          liabilities_gbp: number;
+        };
+      }>("/api/net-worth"),
+  });
+  const stale = useQuery({
+    queryKey: ["stale-holdings"],
+    queryFn: () => api.get<StaleHoldingsSummary>("/api/stale-holdings"),
+  });
+  const staleCount = headlineCount(stale.data);
+  const waiting = useQuery({
+    queryKey: ["documents-waiting"],
+    queryFn: () =>
+      api.get<{
+        documents_waiting: number;
+        journals_waiting: number;
+        filing_failed: number;
+        can_open: boolean;
+      }>("/api/documents/waiting-count"),
+  });
 
   const spendSeries = useQuery({
-    queryKey: ["spend-series"],
+    queryKey: ["spend-series", categories.data?.categories.map((c) => c.id).join(",")],
     queryFn: async () => {
       const to = Math.floor(Date.now() / 1000);
       const from = to - 30 * 86_400;
       const txns = await api.get<TransactionsListResponse>(
         `/api/transactions?from=${from}&to=${to}&is_credit=false&limit=1000`
       );
+      const skip = transferCategoryIds(categories.data?.categories ?? []);
       const byDay: Record<string, number> = {};
       for (let d = 0; d < 30; d++) {
         const ts = (from + d * 86_400) * 1000;
         byDay[new Date(ts).toISOString().slice(0, 10)] = 0;
       }
       for (const t of txns.transactions) {
+        if (t.transfer_pair_id != null) continue;
+        if (t.category_id != null && skip.has(t.category_id)) continue;
         const day = new Date(t.timestamp * 1000).toISOString().slice(0, 10);
         if (byDay[day] !== undefined) byDay[day] += t.amount_cents;
       }
@@ -96,11 +152,22 @@ function Dashboard() {
 
   const totalSpend30d =
     spendSeries.data?.reduce((acc, d) => acc + d.spend, 0) ?? 0;
-  const market = netWorth.data?.holdings_market_value ?? 0;
-  const gain = netWorth.data?.holdings_unrealised_gain ?? 0;
-  const cost = netWorth.data?.holdings_cost_basis ?? 0;
+  const registerMarket = (register.data?.groups ?? []).reduce(
+    (s, g) => s + g.total_gbp,
+    0
+  );
+  const registerCost = (register.data?.groups ?? []).reduce(
+    (s, g) =>
+      s +
+      g.holdings.reduce((hs, h) => hs + (holdingCostGbp(h) ?? 0), 0),
+    0
+  );
+  const market = (netWorth.data?.holdings_market_value ?? 0) + registerMarket;
+  const cost = (netWorth.data?.holdings_cost_basis ?? 0) + registerCost;
+  const gain = market - cost;
   const gainPct = cost > 0 ? (gain / cost) * 100 : 0;
   const portfolioPositive = gain >= 0;
+  const financeNw = financeNetWorth.data?.net_worth;
 
   // Total cash across bank + card accounts. Cards subtract (they're debt) so the figure
   // is genuine net cash position. Skip accounts without a balance snapshot yet.
@@ -182,6 +249,51 @@ function Dashboard() {
         </div>
       </header>
 
+      {waiting.data && (
+        <section className="card p-5 fade-in flex flex-wrap items-center justify-between gap-4">
+          <div className="flex flex-wrap gap-8">
+            <div>
+              <p className="text-[10px] uppercase tracking-widest text-mid mb-1">
+                Documents waiting
+              </p>
+              <p className="font-extrabold text-3xl mono">
+                {waiting.data.documents_waiting}
+              </p>
+            </div>
+            <div>
+              <p className="text-[10px] uppercase tracking-widest text-mid mb-1">
+                Journals waiting
+              </p>
+              <p className="font-extrabold text-3xl mono">
+                {waiting.data.journals_waiting}
+              </p>
+            </div>
+            {waiting.data.can_open && waiting.data.filing_failed > 0 && (
+              <div>
+                <p className="text-[10px] uppercase tracking-widest text-mid mb-1">
+                  Filing check failed
+                </p>
+                <p className="font-extrabold text-3xl mono">
+                  {waiting.data.filing_failed}
+                </p>
+              </div>
+            )}
+          </div>
+          {waiting.data.can_open && (
+            <div className="flex flex-wrap gap-3">
+              <Link to="/documents" className="btn-ghost text-sm">
+                Open documents
+                <ArrowRight className="size-4" />
+              </Link>
+              <Link to="/journals" className="btn-ghost text-sm">
+                Open journals
+                <ArrowRight className="size-4" />
+              </Link>
+            </div>
+          )}
+        </section>
+      )}
+
       {/* Bento grid: 12 cols, varying spans */}
       <div className="grid grid-cols-12 auto-rows-[minmax(0,auto)] gap-4 fade-in-1">
         {/* Safe to spend — forward-looking runway to payday, with a "can I afford this?" check */}
@@ -219,7 +331,14 @@ function Dashboard() {
             </Link>
           </div>
           <div className="flex-1 min-h-[200px]">
-            <PortfolioChart showRangePicker={false} height={220} defaultRange="3mo" />
+            {registerMarket > 0 && (netWorth.data?.holdings_market_value ?? 0) === 0 ? (
+              <p className="text-sm text-mid mt-6 max-w-sm">
+                SIPP holdings come from the Batty valuation feed. Open Investments
+                to see positions. The Yahoo chart covers broker activity only.
+              </p>
+            ) : (
+              <PortfolioChart showRangePicker={false} height={220} defaultRange="3mo" />
+            )}
           </div>
         </section>
 
@@ -277,6 +396,34 @@ function Dashboard() {
               </ResponsiveContainer>
             )}
           </div>
+        </section>
+
+        {/* Household net worth: valuations + banks + broker portfolio */}
+        <section className="card p-7 col-span-12 sm:col-span-6 lg:col-span-4">
+          <p className="text-[10px] uppercase tracking-widest text-mid mb-2">
+            Net worth
+          </p>
+          <p className="font-extrabold text-3xl mono tracking-tight">
+            {formatGbp(financeNw?.net_worth_gbp ?? 0)}
+          </p>
+          <p className="text-xs text-mid mt-1">
+            {formatGbp(financeNw?.assets_gbp ?? 0)} assets ·{" "}
+            {formatGbp(financeNw?.liabilities_gbp ?? 0)} liabilities
+          </p>
+          <Link
+            to="/net-worth"
+            className="text-sm text-green font-semibold hover:text-green-deep inline-flex items-center gap-1 mt-3"
+          >
+            Explanation <ArrowRight className="size-4" />
+          </Link>
+          {staleCount != null && (
+            <Link
+              to={STALE_LIST_ROUTE}
+              className="text-sm font-semibold hover:text-green inline-flex items-center gap-1 mt-2"
+            >
+              {staleCount} stale <ArrowRight className="size-4" />
+            </Link>
+          )}
         </section>
 
         {/* Accounts count tile */}
@@ -354,20 +501,9 @@ function Dashboard() {
                   headlineCents != null &&
                   (isCard ? headlineCents > 0 : headlineCents < 0);
                 const showLast4 = a.card_last4 && a.card_last4 !== "null";
-                // Friendly type label. TrueLayer's raw account_type "TRANSACTION" means a
-                // current account; cards from the /cards endpoint are credit cards.
-                const typeLabel = isCard
-                  ? "Credit card"
-                  : a.account_type === "TRANSACTION"
-                    ? "Current account"
-                    : a.account_type === "SAVINGS"
-                      ? "Savings"
-                      : a.account_type
-                        ? a.account_type
-                            .replace(/_/g, " ")
-                            .toLowerCase()
-                            .replace(/^./, (c) => c.toUpperCase())
-                        : "Account";
+                // Friendly type label. TrueLayer TRANSACTION/SAVINGS/CARD plus manual types.
+                const typeLabel =
+                  accountTypeLabel(a.account_type) ?? (isCard ? "Credit card" : "Account");
                 return (
                   <div
                     key={a.id}
@@ -439,12 +575,11 @@ function Dashboard() {
           )}
         </section>
 
-        {/* Direct debits & bills — no dates (DD dates can't be reliably forecast; see notes).
-            Deduped by name so duplicate mandates don't show twice. */}
+        {/* Direct debits & regular payments — expected dates come from each regular. */}
         <section className="card p-7 col-span-12 lg:col-span-5">
           <div className="flex items-baseline justify-between mb-4">
             <h2 className="text-lg font-semibold">
-              Direct debits <em className="text-mid">&amp; bills</em>
+              Regular <em className="text-mid">payments</em>
             </h2>
             <Link
               to="/bills"
@@ -453,6 +588,21 @@ function Dashboard() {
               All <ArrowRight className="size-3.5" />
             </Link>
           </div>
+          {smileFunding.data && (
+            <div className="mb-4 pb-4 border-b border-thin">
+              <p className="text-[11px] uppercase tracking-widest text-mid mb-1">
+                Smile · fund{" "}
+                {smileFunding.data.next_month_label ?? "next month"}
+              </p>
+              <p className="text-xl font-extrabold tracking-tight">
+                Transfer in {formatMoney(smileFunding.data.transfer_in_cents)}
+              </p>
+              <p className="text-[11px] text-mid mt-0.5">
+                remaining this month plus next month, with{" "}
+                {formatMoney(smileFunding.data.slack_cents)} slack
+              </p>
+            </div>
+          )}
           {(() => {
             const seen = new Set<string>();
             const deduped = (upcoming.data?.bills ?? []).filter((b) => {
@@ -468,7 +618,14 @@ function Dashboard() {
                     key={b.id}
                     className="flex items-center justify-between text-sm pb-3 border-b border-thin last:border-0 last:pb-0"
                   >
-                    <p className="font-medium truncate min-w-0">{b.name}</p>
+                    <div className="min-w-0">
+                      <p className="font-medium truncate">{b.name}</p>
+                      {b.next_expected_date && (
+                        <p className="text-[11px] text-mid">
+                          {formatDate(b.next_expected_date)}
+                        </p>
+                      )}
+                    </div>
                     <p className="mono font-semibold shrink-0 ml-2">
                       {b.expected_amount_max_cents > 0
                         ? formatMoney(b.expected_amount_max_cents, b.currency)
@@ -478,7 +635,7 @@ function Dashboard() {
                 ))}
               </ul>
             ) : (
-              <p className="text-sm text-mid">No direct debits or bills yet.</p>
+              <p className="text-sm text-mid">No regular payments yet.</p>
             );
           })()}
         </section>
@@ -516,7 +673,7 @@ function Dashboard() {
                     </td>
                     <td className="py-3 pr-3">
                       <span className="font-medium">
-                        {t.merchant_name || t.description}
+                        {displayPayee(t)}
                       </span>
                       {t.is_pending ? (
                         <span className="pill-orange ml-2">Pending</span>

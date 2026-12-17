@@ -1,33 +1,26 @@
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, Link } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   flexRender,
   getCoreRowModel,
-  getFilteredRowModel,
   getSortedRowModel,
   useReactTable,
   type ColumnDef,
   type SortingState,
 } from "@tanstack/react-table";
-import { useVirtualizer } from "@tanstack/react-virtual";
-import { useMemo, useRef, useState } from "react";
-import { z } from "zod";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Sparkles,
   ArrowDownRight,
   ArrowUpRight,
   Search,
   X,
-  RefreshCw,
-  Tag,
-  Hash,
-  Calendar,
-  Building2,
-  Receipt,
-  StickyNote,
 } from "lucide-react";
+import { CategorySelect } from "@/components/CategorySelect";
+import { TransactionDrawer } from "@/components/TransactionDrawer";
+import { facetCategoryLabel } from "@/lib/categories";
 import { api } from "@/lib/api";
-import { formatMoney, formatDate } from "@/lib/format";
+import { formatMoney, formatDate, displayPayee } from "@/lib/format";
 import type {
   Account,
   Category,
@@ -35,27 +28,19 @@ import type {
   TransactionsListResponse,
 } from "@/types/api";
 
-const searchSchema = z.object({
-  account_ids: z.string().optional(),
-  category_ids: z.string().optional(),
-  q: z.string().optional(),
-  from: z.coerce.number().optional(),
-  to: z.coerce.number().optional(),
-});
-
 export const Route = createFileRoute("/transactions")({
-  validateSearch: searchSchema,
   component: TransactionsPage,
 });
 
 function TransactionsPage() {
-  const search = Route.useSearch();
-  const navigate = Route.useNavigate();
   const qc = useQueryClient();
   const [sorting, setSorting] = useState<SortingState>([
     { id: "timestamp", desc: true },
   ]);
   const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [accountIds, setAccountIds] = useState<number[]>([]);
+  const [categoryIds, setCategoryIds] = useState<number[]>([]);
+  const [q, setQ] = useState("");
 
   const accounts = useQuery({
     queryKey: ["accounts"],
@@ -71,18 +56,21 @@ function TransactionsPage() {
       api.get<{ openrouter_configured: boolean }>("/api/ai/settings"),
   });
 
-  const qs = new URLSearchParams();
-  if (search.account_ids) qs.set("account_ids", search.account_ids);
-  if (search.category_ids) qs.set("category_ids", search.category_ids);
-  if (search.q) qs.set("q", search.q);
-  if (search.from) qs.set("from", String(search.from));
-  if (search.to) qs.set("to", String(search.to));
-  qs.set("limit", "500");
+  const qs = useMemo(() => {
+    const p = new URLSearchParams();
+    if (accountIds.length) p.set("account_ids", accountIds.join(","));
+    if (categoryIds.length) p.set("category_ids", categoryIds.join(","));
+    const trimmed = q.trim();
+    if (trimmed) p.set("q", trimmed);
+    p.set("limit", "500");
+    return p.toString();
+  }, [accountIds, categoryIds, q]);
 
   const txns = useQuery({
-    queryKey: ["transactions", qs.toString()],
+    queryKey: ["transactions", qs],
     queryFn: () =>
       api.get<TransactionsListResponse>(`/api/transactions?${qs}`),
+    placeholderData: (prev) => prev,
   });
 
   const cmap = useMemo(() => {
@@ -99,13 +87,26 @@ function TransactionsPage() {
   const setCategory = useMutation({
     mutationFn: ({ id, cat }: { id: number; cat: number | null }) =>
       api.patch(`/api/transactions/${id}`, { category_id: cat }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["transactions"] }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["transactions"] });
+      qc.invalidateQueries({ queryKey: ["transactions-review"] });
+      qc.invalidateQueries({ queryKey: ["transfers"] });
+    },
   });
 
   const saveNotes = useMutation({
     mutationFn: ({ id, notes }: { id: number; notes: string | null }) =>
       api.patch(`/api/transactions/${id}`, { notes }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["transactions"] }),
+  });
+
+  const savePurpose = useMutation({
+    mutationFn: ({ id, purpose }: { id: number; purpose: string | null }) =>
+      api.patch(`/api/transactions/${id}`, { purpose, set_purpose: true }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["transactions"] });
+      qc.invalidateQueries({ queryKey: ["transaction"] });
+    },
   });
 
   const suggestOne = useMutation({
@@ -128,6 +129,18 @@ function TransactionsPage() {
       ),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["transactions"] }),
   });
+
+  // Keep mutate fns in refs so column defs stay referentially stable. Recreating
+  // columns every render (useMutation objects are new each time) was making
+  // the virtualizer + table fight and freeze the page.
+  const setCategoryMutate = setCategory.mutate;
+  const suggestOneMutate = suggestOne.mutate;
+  const setCategoryRef = useRef(setCategoryMutate);
+  const suggestOneRef = useRef(suggestOneMutate);
+  setCategoryRef.current = setCategoryMutate;
+  suggestOneRef.current = suggestOneMutate;
+  const suggestPendingId =
+    suggestOne.isPending && suggestOne.variables != null ? suggestOne.variables : null;
 
   const columns = useMemo<ColumnDef<Transaction>[]>(
     () => [
@@ -160,17 +173,24 @@ function TransactionsPage() {
         header: "Account",
         cell: (info) => {
           const a = amap.get(info.getValue<number>());
-          return <span className="text-xs text-mid">{a?.display_name || "—"}</span>;
+          return (
+            <span className="text-xs text-mid">
+              {a?.custom_display_name || a?.display_name || "—"}
+            </span>
+          );
         },
         size: 120,
       },
       {
         id: "description",
-        accessorFn: (r) => r.merchant_name || r.description,
+        accessorFn: (r) => displayPayee(r),
         header: "Description",
         cell: (info) => (
           <div className="truncate">
             <span className="font-medium">{info.getValue<string>()}</span>
+            {info.row.original.transfer_pair_id != null && (
+              <span className="pill-grey ml-2">Transfer</span>
+            )}
             {info.row.original.is_pending === 1 && (
               <span className="pill-orange ml-2">Pending</span>
             )}
@@ -184,32 +204,26 @@ function TransactionsPage() {
         cell: (info) => {
           const t = info.row.original;
           const cid = info.getValue<number | null>();
-          const c = cid ? cmap.get(cid) : null;
+          const cats = categories.data?.categories ?? [];
           return (
             <div className="flex items-center gap-1.5">
-              <select
+              <CategorySelect
                 className="text-xs bg-transparent border border-thin px-1.5 py-0.5 focus:outline-none focus:border-green"
-                value={cid ?? ""}
-                onChange={(e) =>
-                  setCategory.mutate({
+                categories={cats}
+                value={cid}
+                onChange={(cat) =>
+                  setCategoryRef.current({
                     id: t.id,
-                    cat: e.target.value ? Number(e.target.value) : null,
+                    cat,
                   })
                 }
-              >
-                <option value="">Uncategorised</option>
-                {categories.data?.categories.map((cc) => (
-                  <option key={cc.id} value={cc.id}>
-                    {cc.name}
-                  </option>
-                ))}
-              </select>
-              {aiSettings.data?.openrouter_configured && !c && (
+              />
+              {aiSettings.data?.openrouter_configured && !cid && (
                 <button
                   className="btn-ghost text-[10px] !px-1.5 !py-0.5"
                   title="Ask AI to categorise"
-                  onClick={() => suggestOne.mutate(t.id)}
-                  disabled={suggestOne.isPending && suggestOne.variables === t.id}
+                  onClick={() => suggestOneRef.current(t.id)}
+                  disabled={suggestPendingId === t.id}
                 >
                   <Sparkles className="size-3 text-orange" />
                 </button>
@@ -239,7 +253,7 @@ function TransactionsPage() {
         size: 120,
       },
     ],
-    [amap, cmap, categories.data, aiSettings.data, setCategory, suggestOne]
+    [amap, categories.data, aiSettings.data, suggestPendingId]
   );
 
   const rows = txns.data?.transactions ?? [];
@@ -248,18 +262,11 @@ function TransactionsPage() {
     columns,
     state: { sorting },
     onSortingChange: setSorting,
+    getRowId: (row) => String(row.id),
     getCoreRowModel: getCoreRowModel(),
     getSortedRowModel: getSortedRowModel(),
-    getFilteredRowModel: getFilteredRowModel(),
   });
-
-  const parentRef = useRef<HTMLDivElement>(null);
-  const virt = useVirtualizer({
-    count: table.getRowModel().rows.length,
-    getScrollElement: () => parentRef.current,
-    estimateSize: () => 44,
-    overscan: 12,
-  });
+  const tableRows = table.getRowModel().rows;
 
   const selectedTxn = rows.find((t) => t.id === selectedId) ?? null;
 
@@ -271,7 +278,13 @@ function TransactionsPage() {
             <em>Transactions</em>
           </h1>
           <p className="text-sm text-mid">
-            {txns.data?.total ?? 0} total · showing {rows.length}
+            {txns.data?.total ?? 0} total · showing {rows.length}{" "}
+            <Link to="/transfers" className="text-green hover:underline ml-1">
+              Transfers
+            </Link>
+            <Link to="/review" className="text-green hover:underline ml-1">
+              Review queue
+            </Link>
           </p>
         </div>
         {aiSettings.data?.openrouter_configured && (
@@ -294,51 +307,66 @@ function TransactionsPage() {
         </p>
       )}
 
-      {/* Filter bar */}
-      <div className="card p-3 flex flex-wrap items-center gap-2 fade-in-1">
+      {/* Filter bar — z-20 so the account/category popover paints above the table */}
+      <div className="card p-3 flex flex-wrap items-center gap-2 fade-in-1 relative z-20">
         <div className="relative flex-1 min-w-[200px] max-w-md">
           <Search className="absolute left-3 top-1/2 -translate-y-1/2 size-4 text-mid" />
           <input
             className="input pl-9"
             placeholder="Search description or merchant"
-            value={search.q ?? ""}
-            onChange={(e) =>
-              navigate({
-                search: (s) => ({ ...s, q: e.target.value || undefined }),
-              })
-            }
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
           />
         </div>
         <FacetSelect
           label="Account"
-          value={search.account_ids}
-          onChange={(v) =>
-            navigate({ search: (s) => ({ ...s, account_ids: v }) })
-          }
+          value={accountIds}
+          onChange={(ids) => {
+            const next = ids ?? [];
+            setAccountIds((prev) =>
+              prev.length === next.length && prev.every((id) => next.includes(id))
+                ? prev
+                : next
+            );
+          }}
           options={
             accounts.data?.accounts.map((a) => ({
-              label: a.display_name,
-              value: String(a.id),
+              label: a.custom_display_name || a.display_name,
+              value: a.id,
             })) ?? []
           }
         />
         <FacetSelect
           label="Category"
-          value={search.category_ids}
-          onChange={(v) =>
-            navigate({ search: (s) => ({ ...s, category_ids: v }) })
-          }
+          value={categoryIds}
+          onChange={(ids) => {
+            const next = ids ?? [];
+            setCategoryIds((prev) =>
+              prev.length === next.length && prev.every((id) => next.includes(id))
+                ? prev
+                : next
+            );
+          }}
           options={
             categories.data?.categories.map((c) => ({
-              label: c.name,
-              value: String(c.id),
+              label: facetCategoryLabel(
+                c,
+                new Map(
+                  (categories.data?.categories ?? []).map((x) => [x.id, x])
+                )
+              ),
+              value: c.id,
             })) ?? []
           }
         />
-        {(search.account_ids || search.category_ids || search.q) && (
+        {(accountIds.length > 0 || categoryIds.length > 0 || q) && (
           <button
             className="btn-ghost"
-            onClick={() => navigate({ search: () => ({}) })}
+            onClick={() => {
+              setAccountIds([]);
+              setCategoryIds([]);
+              setQ("");
+            }}
           >
             <X className="size-4" /> Clear
           </button>
@@ -357,43 +385,28 @@ function TransactionsPage() {
           )}
         </div>
         <div
-          ref={parentRef}
           className="overflow-auto"
           style={{ height: "calc(100vh - 320px)" }}
         >
-          <div style={{ height: virt.getTotalSize(), position: "relative" }}>
-            {virt.getVirtualItems().map((vi) => {
-              const row = table.getRowModel().rows[vi.index];
-              return (
-                <div
-                  key={row.id}
-                  className={`grid grid-cols-[28px_100px_120px_1fr_200px_120px] gap-3 px-4 items-center border-b border-thin hover:bg-cream/60 cursor-pointer ${
-                    selectedId === row.original.id ? "bg-green/5" : ""
-                  }`}
-                  onClick={(e) => {
-                    // Don't open drawer if user clicked a control inside the row (category select, AI button)
-                    const tag = (e.target as HTMLElement).tagName;
-                    if (tag === "SELECT" || tag === "BUTTON" || tag === "OPTION") return;
-                    setSelectedId(row.original.id);
-                  }}
-                  style={{
-                    position: "absolute",
-                    top: 0,
-                    left: 0,
-                    right: 0,
-                    height: `${vi.size}px`,
-                    transform: `translateY(${vi.start}px)`,
-                  }}
-                >
-                  {row.getVisibleCells().map((cell) => (
-                    <div key={cell.id} className="text-sm truncate">
-                      {flexRender(cell.column.columnDef.cell, cell.getContext())}
-                    </div>
-                  ))}
+          {tableRows.map((row) => (
+            <div
+              key={row.id}
+              className={`grid grid-cols-[28px_100px_120px_1fr_200px_120px] gap-3 px-4 items-center border-b border-thin hover:bg-cream/60 cursor-pointer min-h-11 ${
+                selectedId === row.original.id ? "bg-green/5" : ""
+              }`}
+              onClick={(e) => {
+                const tag = (e.target as HTMLElement).tagName;
+                if (tag === "SELECT" || tag === "BUTTON" || tag === "OPTION") return;
+                setSelectedId(row.original.id);
+              }}
+            >
+              {row.getVisibleCells().map((cell) => (
+                <div key={cell.id} className="text-sm truncate py-2">
+                  {flexRender(cell.column.columnDef.cell, cell.getContext())}
                 </div>
-              );
-            })}
-          </div>
+              ))}
+            </div>
+          ))}
         </div>
       </div>
 
@@ -401,6 +414,7 @@ function TransactionsPage() {
         <TransactionDrawer
           txn={selectedTxn}
           account={amap.get(selectedTxn.account_id) ?? null}
+          accounts={accounts.data?.accounts ?? []}
           category={selectedTxn.category_id ? cmap.get(selectedTxn.category_id) ?? null : null}
           categories={categories.data?.categories ?? []}
           onClose={() => setSelectedId(null)}
@@ -410,194 +424,11 @@ function TransactionsPage() {
           onSetNotes={(notes) =>
             saveNotes.mutate({ id: selectedTxn.id, notes })
           }
+          onSetPurpose={(purpose) =>
+            savePurpose.mutate({ id: selectedTxn.id, purpose })
+          }
         />
       )}
-    </div>
-  );
-}
-
-function TransactionDrawer({
-  txn,
-  account,
-  category,
-  categories,
-  onClose,
-  onSetCategory,
-  onSetNotes,
-}: {
-  txn: Transaction;
-  account: Account | null;
-  category: Category | null;
-  categories: Category[];
-  onClose: () => void;
-  onSetCategory: (id: number | null) => void;
-  onSetNotes: (notes: string | null) => void;
-}) {
-  const [notesDraft, setNotesDraft] = useState(txn.notes ?? "");
-  // Reset draft when switching to a different transaction
-  const lastTxnId = useRef(txn.id);
-  if (lastTxnId.current !== txn.id) {
-    lastTxnId.current = txn.id;
-    setNotesDraft(txn.notes ?? "");
-  }
-  return (
-    <>
-      <div
-        className="fixed inset-0 bg-ink/20 backdrop-blur-sm z-40"
-        onClick={onClose}
-      />
-      <aside className="fixed right-0 top-0 bottom-0 w-full sm:w-[480px] bg-cream border-l border-thin z-50 overflow-y-auto fade-in shadow-2xl">
-        <header className="sticky top-0 bg-cream/95 backdrop-blur p-5 border-b border-thin flex items-center justify-between">
-          <div className="min-w-0 flex-1">
-            <p className="text-[10px] uppercase tracking-widest text-mid mb-1">
-              Transaction · #{txn.id}
-            </p>
-            <h2 className="text-xl font-extrabold truncate">
-              {txn.merchant_name || txn.description}
-            </h2>
-          </div>
-          <button
-            className="btn-ghost p-1.5 -m-1.5"
-            onClick={onClose}
-            aria-label="Close"
-          >
-            <X className="size-5" />
-          </button>
-        </header>
-
-        <div className="p-5 space-y-6">
-          {/* Amount hero */}
-          <div className="text-center py-4">
-            <p
-              className={`mono font-extrabold text-5xl tracking-tight ${
-                txn.is_credit ? "text-green" : "text-ink"
-              }`}
-            >
-              {txn.is_credit ? "+" : "−"}
-              {formatMoney(txn.amount_cents, txn.currency)}
-            </p>
-            {txn.is_pending === 1 && (
-              <span className="pill-orange mt-2 inline-block">Pending</span>
-            )}
-          </div>
-
-          {/* Core facts */}
-          <dl className="space-y-3">
-            <DrawerRow icon={<Calendar className="size-4" />} label="Date">
-              <span className="mono text-sm">{formatDate(txn.timestamp)}</span>
-              <span className="text-mid text-xs ml-2">
-                {new Date(txn.timestamp * 1000).toLocaleTimeString("en-GB")}
-              </span>
-            </DrawerRow>
-            <DrawerRow icon={<Building2 className="size-4" />} label="Account">
-              <span className="text-sm font-medium">
-                {account?.custom_display_name || account?.display_name || "—"}
-              </span>
-              {account?.iban && (
-                <p className="mono text-[11px] text-mid mt-0.5">{account.iban}</p>
-              )}
-              {account?.card_last4 && (
-                <p className="mono text-[11px] text-mid mt-0.5">•••• {account.card_last4}</p>
-              )}
-            </DrawerRow>
-            <DrawerRow icon={<Receipt className="size-4" />} label="Description">
-              <p className="text-sm break-words">{txn.description}</p>
-              {txn.merchant_name && txn.merchant_name !== txn.description && (
-                <p className="text-xs text-mid mt-1">
-                  Merchant: <span className="font-medium">{txn.merchant_name}</span>
-                </p>
-              )}
-            </DrawerRow>
-            {(txn.counterparty_name || txn.counterparty_iban) && (
-              <DrawerRow icon={<Hash className="size-4" />} label="Counterparty">
-                {txn.counterparty_name && (
-                  <p className="text-sm">{txn.counterparty_name}</p>
-                )}
-                {txn.counterparty_iban && (
-                  <p className="mono text-[11px] text-mid mt-0.5">
-                    {txn.counterparty_iban}
-                  </p>
-                )}
-              </DrawerRow>
-            )}
-            <DrawerRow icon={<Tag className="size-4" />} label="Category">
-              <select
-                className="input text-sm py-1.5"
-                value={txn.category_id ?? ""}
-                onChange={(e) =>
-                  onSetCategory(e.target.value ? Number(e.target.value) : null)
-                }
-              >
-                <option value="">Uncategorised</option>
-                {categories.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
-              {category && (
-                <p className="text-[11px] text-mid mt-1">
-                  Currently: <span className="font-semibold">{category.name}</span>
-                </p>
-              )}
-            </DrawerRow>
-            <DrawerRow icon={<StickyNote className="size-4" />} label="Notes">
-              <textarea
-                className="input text-sm w-full"
-                rows={3}
-                value={notesDraft}
-                onChange={(e) => setNotesDraft(e.target.value)}
-                onBlur={() => {
-                  const next = notesDraft.trim() || null;
-                  if (next !== (txn.notes ?? null)) onSetNotes(next);
-                }}
-                placeholder="Add a note (autosaves on blur)"
-              />
-            </DrawerRow>
-          </dl>
-
-          {/* Raw provider data — collapsed by default */}
-          <details className="card p-3 bg-ink/[0.02]">
-            <summary className="text-[10px] uppercase tracking-widest text-mid cursor-pointer">
-              Raw provider payload
-            </summary>
-            <pre className="text-[10px] mono mt-2 overflow-x-auto whitespace-pre-wrap break-all">
-              {JSON.stringify(
-                {
-                  provider_txn_id: txn.provider_txn_id,
-                  timestamp: txn.timestamp,
-                  is_credit: txn.is_credit,
-                  is_pending: txn.is_pending,
-                  amount_cents: txn.amount_cents,
-                  currency: txn.currency,
-                },
-                null,
-                2
-              )}
-            </pre>
-          </details>
-        </div>
-      </aside>
-    </>
-  );
-}
-
-function DrawerRow({
-  icon,
-  label,
-  children,
-}: {
-  icon: React.ReactNode;
-  label: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <div className="flex gap-3">
-      <dt className="text-mid shrink-0 w-28 flex items-start gap-1.5 text-[11px] uppercase tracking-widest pt-1">
-        {icon}
-        {label}
-      </dt>
-      <dd className="flex-1 min-w-0">{children}</dd>
     </div>
   );
 }
@@ -609,43 +440,61 @@ function FacetSelect({
   options,
 }: {
   label: string;
-  value: string | undefined;
-  onChange: (v: string | undefined) => void;
-  options: { label: string; value: string }[];
+  value: number[] | undefined;
+  onChange: (v: number[] | undefined) => void;
+  options: { label: string; value: number }[];
 }) {
-  const selected = new Set((value ?? "").split(",").filter(Boolean));
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const selected = useMemo(() => new Set(value ?? []), [value]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDoc = (e: MouseEvent) => {
+      if (!rootRef.current?.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener("mousedown", onDoc);
+    return () => document.removeEventListener("mousedown", onDoc);
+  }, [open]);
+
   return (
-    <details className="relative">
-      <summary className="btn-secondary list-none cursor-pointer">
+    <div className="relative" ref={rootRef}>
+      <button
+        type="button"
+        className="btn-secondary"
+        onClick={() => setOpen((o) => !o)}
+        aria-expanded={open}
+      >
         {label}
         {selected.size > 0 && (
           <span className="pill-grey ml-1">{selected.size}</span>
         )}
-      </summary>
-      <div className="absolute z-10 mt-1 card p-2 w-56 max-h-72 overflow-y-auto">
-        {options.map((o) => (
-          <label
-            key={o.value}
-            className="flex items-center gap-2 py-1 px-1 text-sm hover:bg-cream rounded cursor-pointer"
-          >
-            <input
-              type="checkbox"
-              checked={selected.has(o.value)}
-              onChange={(e) => {
-                if (e.target.checked) selected.add(o.value);
-                else selected.delete(o.value);
-                onChange(
-                  selected.size ? Array.from(selected).join(",") : undefined
-                );
-              }}
-            />
-            <span className="truncate">{o.label}</span>
-          </label>
-        ))}
-        {options.length === 0 && (
-          <p className="text-xs text-mid p-2">None yet.</p>
-        )}
-      </div>
-    </details>
+      </button>
+      {open && (
+        <div className="absolute left-0 top-full z-50 mt-1 card p-2 w-56 max-h-72 overflow-y-auto shadow-lg">
+          {options.map((o) => (
+            <label
+              key={o.value}
+              className="flex items-center gap-2 py-1 px-1 text-sm hover:bg-cream rounded cursor-pointer"
+            >
+              <input
+                type="checkbox"
+                checked={selected.has(o.value)}
+                onChange={(e) => {
+                  const next = new Set(selected);
+                  if (e.target.checked) next.add(o.value);
+                  else next.delete(o.value);
+                  onChange(next.size ? Array.from(next) : undefined);
+                }}
+              />
+              <span className="truncate">{o.label}</span>
+            </label>
+          ))}
+          {options.length === 0 && (
+            <p className="text-xs text-mid p-2">None yet.</p>
+          )}
+        </div>
+      )}
+    </div>
   );
 }
