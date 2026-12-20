@@ -195,7 +195,7 @@ function ClaimPacks() {
       )}
       {!packs.isLoading && rows.length === 0 && (
         <div className="card p-5 text-sm text-mid">
-          No packs yet. Mark RemixMix, Cencora, or both, then prepare packs.
+          No packs yet. Pick Personal, RemixMix or Cencora, then prepare packs.
         </div>
       )}
       <ul className="space-y-4">

@@ -249,41 +249,41 @@ property and mortgage detail pages, and **Forecasts**.
 
 ## Vanquis statement PDFs
 
-Vanquis has no Open Banking feed. Speed copies monthly PDFs from Dropbox into
+Vanquis has no Open Banking feed. Speed copies monthly PDFs from Google Drive into
 `data/inbound/vanquis/`; the container imports them onto the Vanquis card
 account and the host script files a successful drop onto OneDrive.
 
 | | Path |
 |---|---|
-| Drop | `Dropbox\!Inbox\Documents\Vanquis Statements` (and `Inbox\` under it) |
-| rclone drop | `dropbox:!Inbox/Documents/Vanquis Statements` |
+| Drop | `Google Drive\Tally\Vanquis to Tally\Drop` |
+| rclone drop | `gdrive:Tally/Vanquis to Tally/Drop` |
 | Archive | `OneDrive\Documents\Financial\Vanquis Statements\YYYYMM -MonthlyStatement.pdf` |
 | rclone archive | `onedrive:Documents/Financial/Vanquis Statements` |
 
 Cron on Speed (`*/15`) runs `scripts/sync-tally-vanquis-statements.sh`. Re-dropping
-an already-imported statement does not duplicate rows; the Dropbox copy is still
+an already-imported statement does not duplicate rows; the Google Drive copy is still
 removed and OneDrive is not overwritten. A parse failure leaves the file in
-Dropbox for the next run. Statement lines dated before 2025 are not stored.
+Google Drive for the next run. Statement lines dated before 2025 are not stored.
 `POST /internal/vanquis/import` (loopback) runs the import immediately.
 
 ## Capital on Tap statement PDFs
 
-Capital on Tap has no Open Banking feed. Speed copies monthly PDFs from Dropbox
+Capital on Tap has no Open Banking feed. Speed copies monthly PDFs from Google Drive
 into `data/inbound/capital-on-tap/`; the container imports them onto the existing
 Capital On Tap card account and the host script files a successful drop onto
 OneDrive.
 
 | | Path |
 |---|---|
-| Drop | `Dropbox\!Inbox\Documents\CapitalOnTap Statements` (folder root only) |
-| rclone drop | `dropbox:!Inbox/Documents/CapitalOnTap Statements` |
+| Drop | `Google Drive\Tally\Capital On Tap to Tally\Drop` |
+| rclone drop | `gdrive:Tally/Capital On Tap to Tally/Drop` |
 | Archive | `OneDrive\Documents\Financial\CapitalOnTap Statements\YYYYMM -MonthlyStatement.pdf` |
 | rclone archive | `onedrive:Documents/Financial/CapitalOnTap Statements` |
 
 `YYYYMM` is the statement period end on the PDF. Cron on Speed (`*/15`) runs
 `scripts/sync-tally-capital-on-tap-statements.sh`. Re-dropping an already-imported
-statement does not duplicate rows; the Dropbox copy is still removed and OneDrive
-is not overwritten. A parse failure leaves the file in Dropbox for the next run.
+statement does not duplicate rows; the Google Drive copy is still removed and OneDrive
+is not overwritten. A parse failure leaves the file in Google Drive for the next run.
 `POST /internal/capital-on-tap/import` (loopback) runs the import immediately.
 
 ## Build from source
