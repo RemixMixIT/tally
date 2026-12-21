@@ -165,15 +165,37 @@ pub async fn not_a_receipt(
     })))
 }
 
-pub async fn email_health() -> Json<Value> {
-    Json(crate::intake_consumer::health_view().await)
+pub async fn email_health(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(crate::intake_consumer::health_view(&state.db).await)
 }
 
 pub async fn email_poll(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let mut health = crate::intake_consumer::health_view().await;
-    let result = crate::intake_consumer::poll_once(&state.db).await;
-    health["polled"] = json!(false);
-    health["result"] = json!(result);
+    let adapter = crate::outlook_adapter::poll_once().await;
+    crate::intake_consumer::record_adapter_status(&state.db, &adapter).await;
+    if adapter.failed {
+        tracing::warn!(
+            skipped = adapter.skipped,
+            failed = adapter.failed,
+            reason = %adapter.reason,
+            submitted = adapter.submitted,
+            "outlook adapter poll failed"
+        );
+    }
+    let consumer = crate::intake_consumer::poll_once(&state.db).await;
+    crate::intake_consumer::record_consumer_status(&state.db, &consumer).await;
+    let mut health = crate::intake_consumer::health_view(&state.db).await;
+    health["polled"] = json!(!adapter.skipped || !consumer.skipped);
+    health["adapter_failed"] = json!(adapter.failed);
+    health["consumer_failed"] = json!(consumer.failed);
+    health["result"] = json!(if adapter.failed {
+        adapter.reason.clone()
+    } else if consumer.failed {
+        consumer.reason.clone()
+    } else if adapter.skipped && consumer.skipped {
+        "shipped off".to_string()
+    } else {
+        consumer.reason.clone()
+    });
     Json(health)
 }
 

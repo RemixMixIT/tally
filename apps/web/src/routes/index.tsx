@@ -41,6 +41,7 @@ import {
   Plus,
   Wallet,
   RefreshCw,
+  AlertTriangle,
 } from "lucide-react";
 
 export const Route = createFileRoute("/")({
@@ -122,6 +123,16 @@ function Dashboard() {
         can_open: boolean;
       }>("/api/documents/waiting-count"),
   });
+  const mailHealth = useQuery({
+    queryKey: ["email-receipts"],
+    queryFn: () =>
+      api.get<{
+        adapter_last_error?: string;
+        consumer_last_error?: string;
+      }>("/api/email-receipts"),
+    refetchInterval: 30_000,
+  });
+  const mailError = mailHealth.data?.adapter_last_error || mailHealth.data?.consumer_last_error;
 
   const spendSeries = useQuery({
     queryKey: ["spend-series", categories.data?.categories.map((c) => c.id).join(",")],
@@ -205,6 +216,11 @@ function Dashboard() {
 
   return (
     <div className="p-8 md:p-12 space-y-6">
+      {mailError && (
+        <p className="card p-4 text-sm text-danger flex items-center gap-1.5 fade-in">
+          <AlertTriangle className="size-4" /> Mail poll failed: {mailError}
+        </p>
+      )}
       <header className="fade-in flex items-start justify-between gap-4">
         <div>
           <p className="text-xs uppercase tracking-widest text-mid mb-3">

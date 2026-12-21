@@ -33,6 +33,12 @@ services:
       - /etc/stasis/grok-tally.env:/run/secrets/stasis-tally/token:ro
     env_file:
       - .env
+    environment:
+      # Persist the mail switches across rebuilds. Defaults stay off.
+      TALLY_OUTLOOK_ADAPTER: ${TALLY_OUTLOOK_ADAPTER:-0}
+      TALLY_INTAKE_CONSUMER: ${TALLY_INTAKE_CONSUMER:-0}
+      TALLY_OUTLOOK_POLL_CRON: ${TALLY_OUTLOOK_POLL_CRON:-0 */5 * * * *}
+      TALLY_INTAKE_POLL_CRON: ${TALLY_INTAKE_POLL_CRON:-0 */2 * * * *}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:3001/healthz"]
       interval: 60s

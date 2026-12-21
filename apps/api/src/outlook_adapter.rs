@@ -64,8 +64,38 @@ pub struct GraphReply {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdapterReport {
     pub skipped: bool,
+    pub failed: bool,
     pub reason: String,
     pub submitted: u32,
+}
+
+impl AdapterReport {
+    pub fn skipped(reason: &str) -> Self {
+        Self {
+            skipped: true,
+            failed: false,
+            reason: reason.to_string(),
+            submitted: 0,
+        }
+    }
+
+    pub fn ok(submitted: u32) -> Self {
+        Self {
+            skipped: false,
+            failed: false,
+            reason: String::new(),
+            submitted,
+        }
+    }
+
+    pub fn failed(reason: &str, submitted: u32) -> Self {
+        Self {
+            skipped: false,
+            failed: true,
+            reason: safe_sweep_error(reason),
+            submitted,
+        }
+    }
 }
 
 #[async_trait]
@@ -254,18 +284,12 @@ where
     S: IntakeSink + Send,
 {
     if !channel.active {
-        return Ok(AdapterReport {
-            skipped: true,
-            reason: "channel inactive".into(),
-            submitted: 0,
-        });
+        return Ok(AdapterReport::skipped("channel inactive"));
     }
     if channel.channel_type != "business_outlook" || channel.connects_via != "speed_service" {
-        return Ok(AdapterReport {
-            skipped: true,
-            reason: "channel is not a business outlook speed service".into(),
-            submitted: 0,
-        });
+        return Ok(AdapterReport::skipped(
+            "channel is not a business outlook speed service",
+        ));
     }
     let (delta, mut cursor_is_resume) = if let Some(cursor) = channel.cursor.as_deref() {
         graph_read_url(cursor)?;
@@ -339,11 +363,7 @@ where
     } else {
         sink.finish_sweep(channel, None, None).await?;
     }
-    Ok(AdapterReport {
-        skipped: false,
-        reason: String::new(),
-        submitted,
-    })
+    Ok(AdapterReport::ok(submitted))
 }
 
 fn plan_submit(
@@ -659,20 +679,22 @@ async fn mailbox_access_token(client: &reqwest::Client) -> Result<String, String
 
 pub async fn poll_once() -> AdapterReport {
     if !adapter_enabled() {
-        return AdapterReport {
-            skipped: true,
-            reason: "shipped off".into(),
-            submitted: 0,
-        };
+        return AdapterReport::skipped("shipped off");
     }
-    match live_poll().await {
+    let report = match live_poll().await {
         Ok(report) => report,
-        Err(reason) => AdapterReport {
-            skipped: true,
-            reason: safe_sweep_error(&reason),
-            submitted: 0,
-        },
+        Err(reason) => AdapterReport::failed(&reason, 0),
+    };
+    if report.failed {
+        tracing::warn!(
+            skipped = report.skipped,
+            failed = report.failed,
+            reason = %report.reason,
+            submitted = report.submitted,
+            "outlook adapter poll failed"
+        );
     }
+    report
 }
 
 async fn live_poll() -> Result<AdapterReport, String> {
@@ -709,13 +731,11 @@ async fn live_poll() -> Result<AdapterReport, String> {
                     origin: origin.to_string(),
                     token: stasis_token.clone(),
                 };
-                let _ = sink.finish_sweep(&channel, None, Some(&reason)).await;
+                if let Err(save_reason) = sink.finish_sweep(&channel, None, Some(&reason)).await {
+                    tracing::warn!(reason = %safe_sweep_error(&save_reason), "outlook sweep health save failed");
+                }
             }
-            return Ok(AdapterReport {
-                skipped: false,
-                reason: safe_sweep_error(&reason),
-                submitted: 0,
-            });
+            return Ok(AdapterReport::failed(&reason, 0));
         }
     };
     let dir = crate::mail_safe::receipt_files_dir();
@@ -739,11 +759,11 @@ async fn live_poll() -> Result<AdapterReport, String> {
             Err(reason) => failure = Some(safe_sweep_error(&reason)),
         }
     }
-    Ok(AdapterReport {
-        skipped: false,
-        reason: failure.unwrap_or_default(),
-        submitted,
-    })
+    if let Some(reason) = failure {
+        Ok(AdapterReport::failed(&reason, submitted))
+    } else {
+        Ok(AdapterReport::ok(submitted))
+    }
 }
 
 struct HttpGraph {
@@ -1008,6 +1028,15 @@ MIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nCafe North\r\nTotal 12.40\r
         assert!(!row.active);
         assert!(!adapter_enabled_flag(None));
         assert!(!adapter_enabled_flag(Some("0")));
+        let off = AdapterReport::skipped("shipped off");
+        assert!(off.skipped);
+        assert!(!off.failed);
+        let failed = AdapterReport::failed("channel list failed", 0);
+        assert!(!failed.skipped);
+        assert!(failed.failed);
+        assert_eq!(failed.reason, "channel list failed");
+        let leaked = AdapterReport::failed("from cafe@example.test total 12.40", 0);
+        assert_eq!(leaked.reason, "sweep failed");
     }
 
     #[test]

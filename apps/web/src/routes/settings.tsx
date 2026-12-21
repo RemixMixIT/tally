@@ -121,16 +121,35 @@ function EmailReceiptsSection() {
         active: boolean;
         note: string;
         result?: string;
+        adapter_last_failed?: boolean;
+        consumer_last_failed?: boolean;
+        adapter_last_error?: string;
+        consumer_last_error?: string;
+        adapter_last_reason?: string;
+        consumer_last_reason?: string;
+        adapter_last_at?: string;
+        consumer_last_at?: string;
       }>("/api/email-receipts"),
   });
   const poll = useMutation({
-    mutationFn: () => api.post("/api/email-receipts/poll"),
+    mutationFn: () =>
+      api.post<{
+        result?: string;
+        adapter_failed?: boolean;
+        consumer_failed?: boolean;
+      }>("/api/email-receipts/poll"),
     onSuccess: () => health.refetch(),
   });
   const row = health.data;
+  const mailError = row?.adapter_last_error || row?.consumer_last_error;
   return (
     <section className="card p-6 space-y-3 fade-in-1">
       <h2 className="text-lg font-semibold">Email receipts</h2>
+      {mailError && (
+        <p className="text-sm text-danger flex items-center gap-1.5">
+          <AlertTriangle className="size-4" /> Mail poll failed: {mailError}
+        </p>
+      )}
       <p className="text-sm text-mid">
         Channel {row?.channel_ref ?? "CH-TALLY-1"} reads {row?.folder ?? "Inbox/Tally receipts"}.
         The adapter runs {row?.adapter_cadence ?? "every 5 minutes"} and stays{" "}
@@ -139,9 +158,22 @@ function EmailReceiptsSection() {
         The channel is {row?.active ? "active" : "not active"}.
       </p>
       <p className="text-sm">{row?.note ?? "Mailbox sign-in is B17, not this page."}</p>
+      {(row?.adapter_last_at || row?.consumer_last_at) && (
+        <p className="text-xs text-mid">
+          Last adapter poll {row?.adapter_last_failed ? "failed" : row?.adapter_last_at ? "ok" : "not recorded"}
+          {row?.adapter_last_at ? ` at ${row.adapter_last_at}` : ""}. Last consumer poll{" "}
+          {row?.consumer_last_failed ? "failed" : row?.consumer_last_at ? "ok" : "not recorded"}
+          {row?.consumer_last_at ? ` at ${row.consumer_last_at}` : ""}.
+        </p>
+      )}
       <button className="btn-secondary text-sm" type="button" disabled={poll.isPending} onClick={() => poll.mutate()}>
         {poll.isPending ? "Checking" : "Poll now"}
       </button>
+      {poll.data?.result && (
+        <p className={`text-xs ${poll.data.adapter_failed || poll.data.consumer_failed ? "text-danger" : "text-mid"}`}>
+          Poll result: {poll.data.result}
+        </p>
+      )}
     </section>
   );
 }

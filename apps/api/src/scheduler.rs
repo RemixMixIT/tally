@@ -13,7 +13,7 @@ use anyhow::Result;
 use chrono::{TimeZone, Utc};
 use std::sync::Arc;
 use tokio_cron_scheduler::{Job, JobScheduler};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 pub async fn start_scheduler(state: Arc<AppState>) -> Result<JobScheduler> {
     let sched = JobScheduler::new().await?;
@@ -108,10 +108,17 @@ pub async fn start_scheduler(state: Arc<AppState>) -> Result<JobScheduler> {
     if crate::outlook_adapter::adapter_enabled() {
         let adapter_cron =
             std::env::var("TALLY_OUTLOOK_POLL_CRON").unwrap_or_else(|_| "0 */5 * * * *".to_string());
+        let state_clone = state.clone();
         let adapter_job = Job::new_async(adapter_cron.as_str(), move |_uuid, _l| {
+            let state = state_clone.clone();
             Box::pin(async move {
                 let report = crate::outlook_adapter::poll_once().await;
-                info!(skipped = report.skipped, reason = %report.reason, submitted = report.submitted, "outlook adapter poll");
+                crate::intake_consumer::record_adapter_status(&state.db, &report).await;
+                if report.failed {
+                    warn!(skipped = report.skipped, failed = report.failed, reason = %report.reason, submitted = report.submitted, "outlook adapter poll failed");
+                } else {
+                    info!(skipped = report.skipped, reason = %report.reason, submitted = report.submitted, "outlook adapter poll");
+                }
             })
         })?;
         sched.add(adapter_job).await?;
@@ -125,8 +132,13 @@ pub async fn start_scheduler(state: Arc<AppState>) -> Result<JobScheduler> {
         let intake_job = Job::new_async(intake_cron.as_str(), move |_uuid, _l| {
             let state = state_clone.clone();
             Box::pin(async move {
-                let result = crate::intake_consumer::poll_once(&state.db).await;
-                info!(result, "tally intake consumer poll");
+                let report = crate::intake_consumer::poll_once(&state.db).await;
+                crate::intake_consumer::record_consumer_status(&state.db, &report).await;
+                if report.failed {
+                    warn!(skipped = report.skipped, failed = report.failed, reason = %report.reason, "tally intake consumer poll failed");
+                } else {
+                    info!(skipped = report.skipped, reason = %report.reason, "tally intake consumer poll");
+                }
             })
         })?;
         sched.add(intake_job).await?;
@@ -221,7 +233,21 @@ pub async fn start_scheduler(state: Arc<AppState>) -> Result<JobScheduler> {
         }
         if crate::outlook_adapter::adapter_enabled() {
             let report = crate::outlook_adapter::poll_once().await;
-            info!(skipped = report.skipped, reason = %report.reason, submitted = report.submitted, "startup outlook adapter poll");
+            crate::intake_consumer::record_adapter_status(&startup_state.db, &report).await;
+            if report.failed {
+                warn!(skipped = report.skipped, failed = report.failed, reason = %report.reason, submitted = report.submitted, "startup outlook adapter poll failed");
+            } else {
+                info!(skipped = report.skipped, reason = %report.reason, submitted = report.submitted, "startup outlook adapter poll");
+            }
+        }
+        if crate::intake_consumer::consumer_enabled() {
+            let report = crate::intake_consumer::poll_once(&startup_state.db).await;
+            crate::intake_consumer::record_consumer_status(&startup_state.db, &report).await;
+            if report.failed {
+                warn!(skipped = report.skipped, failed = report.failed, reason = %report.reason, "startup tally intake consumer poll failed");
+            } else {
+                info!(skipped = report.skipped, reason = %report.reason, "startup tally intake consumer poll");
+            }
         }
         if let Err(e) = startup_state.db.link_arrived_account_expenses().await {
             error!("startup pending receipt match failed: {e:#}");

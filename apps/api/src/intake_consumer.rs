@@ -10,6 +10,43 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use tracing::warn;
+
+pub const ADAPTER_STATUS_KEY: &str = "tally_mail_adapter_status";
+pub const CONSUMER_STATUS_KEY: &str = "tally_mail_consumer_status";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsumerReport {
+    pub skipped: bool,
+    pub failed: bool,
+    pub reason: String,
+}
+
+impl ConsumerReport {
+    pub fn skipped(reason: &str) -> Self {
+        Self {
+            skipped: true,
+            failed: false,
+            reason: reason.to_string(),
+        }
+    }
+
+    pub fn ok() -> Self {
+        Self {
+            skipped: false,
+            failed: false,
+            reason: "polled".into(),
+        }
+    }
+
+    pub fn failed(reason: &str) -> Self {
+        Self {
+            skipped: false,
+            failed: true,
+            reason: crate::outlook_adapter::safe_sweep_error(reason),
+        }
+    }
+}
 
 pub const NOT_A_RECEIPT: &str = "Not a receipt";
 const RETRY_LIMIT: u32 = 3;
@@ -305,26 +342,31 @@ pub fn load_stasis_token() -> Result<String, ()> {
     parse_stasis_token_file(&text)
 }
 
-pub async fn poll_once(db: &Db) -> &'static str {
+pub async fn poll_once(db: &Db) -> ConsumerReport {
     if !consumer_enabled() {
-        return "shipped off";
+        return ConsumerReport::skipped("shipped off");
     }
     if load_stasis_token().is_err() {
-        return "stasis token is not configured";
+        let report = ConsumerReport::failed("stasis token is not configured");
+        warn!(reason = %report.reason, "tally intake consumer poll failed");
+        return report;
     }
     match process_ready(db).await {
-        Ok(()) => "polled",
-        Err(_) => "poll failed",
+        Ok(()) => ConsumerReport::ok(),
+        Err(reason) => {
+            let report = ConsumerReport::failed(&reason);
+            warn!(reason = %report.reason, "tally intake consumer poll failed");
+            report
+        }
     }
 }
 
-async fn process_ready(db: &Db) -> Result<(), ()> {
-    let token = load_stasis_token()?;
+async fn process_ready(db: &Db) -> Result<(), String> {
+    let token = load_stasis_token().map_err(|_| "stasis token is not configured".to_string())?;
     let origin = stasis_origin(
         &std::env::var("STASIS_BASE_URL").unwrap_or_else(|_| default_origin().to_string()),
-    )
-    .map_err(|_| ())?;
-    let client = stasis_client().map_err(|_| ())?;
+    )?;
+    let client = stasis_client()?;
     let dir = crate::mail_safe::receipt_files_dir();
     let mut attempts = load_attempts(&dir);
     let mut offset = 0;
@@ -335,11 +377,14 @@ async fn process_ready(db: &Db) -> Result<(), ()> {
             .bearer_auth(&token)
             .send()
             .await
-            .map_err(|_| ())?;
+            .map_err(|_| "intake list failed".to_string())?;
         if response.status().as_u16() != 200 {
-            return Err(());
+            return Err("intake list failed".into());
         }
-        let page: Value = response.json().await.map_err(|_| ())?;
+        let page: Value = response
+            .json()
+            .await
+            .map_err(|_| "intake page refused".to_string())?;
         let rows = keep_tally(parse_items(&page));
         let count = rows.len();
         for item in rows {
@@ -347,10 +392,13 @@ async fn process_ready(db: &Db) -> Result<(), ()> {
                 continue;
             }
             if let Err(note) = process_one(db, &client, &origin, &token, &item, &dir).await {
+                warn!(intake_ref = %item.intake_ref, reason = note, "tally intake item failed");
                 let n = bump_attempt(&mut attempts, &item.intake_ref);
                 if n >= RETRY_LIMIT {
                     if let Ok(update) = plan_error(&item.status, &item.intake_ref, note) {
-                        let _ = send_update(&client, &origin, &token, &update).await;
+                        if send_update(&client, &origin, &token, &update).await.is_err() {
+                            warn!(intake_ref = %item.intake_ref, reason = "intake error writeback failed", "tally intake item failed");
+                        }
                     }
                     attempts.remove(&item.intake_ref);
                 }
@@ -363,7 +411,9 @@ async fn process_ready(db: &Db) -> Result<(), ()> {
         }
         offset += 50;
     }
-    let _ = save_attempts(&dir, &attempts);
+    if save_attempts(&dir, &attempts).is_err() {
+        warn!(reason = "intake attempts save failed", "tally intake consumer poll failed");
+    }
     Ok(())
 }
 
@@ -912,12 +962,75 @@ pub fn channel_health() -> Value {
     })
 }
 
-pub async fn health_view() -> Value {
+pub async fn health_view(db: &Db) -> Value {
     let mut health = channel_health();
     if let Some(active) = tally_channel_active().await {
         health["active"] = json!(active);
     }
+    attach_status(&mut health, db, ADAPTER_STATUS_KEY, "adapter").await;
+    attach_status(&mut health, db, CONSUMER_STATUS_KEY, "consumer").await;
     health
+}
+
+pub async fn record_adapter_status(db: &Db, report: &crate::outlook_adapter::AdapterReport) {
+    if report.skipped {
+        return;
+    }
+    let reason = if report.reason.is_empty() {
+        String::new()
+    } else {
+        crate::outlook_adapter::safe_sweep_error(&report.reason)
+    };
+    let value = json!({
+        "ok": !report.failed,
+        "failed": report.failed,
+        "reason": reason,
+        "submitted": report.submitted,
+        "at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    });
+    if db.set_setting(ADAPTER_STATUS_KEY, &value.to_string()).await.is_err() {
+        warn!(reason = "mail status save failed", "outlook adapter poll failed");
+    }
+}
+
+pub async fn record_consumer_status(db: &Db, report: &ConsumerReport) {
+    if report.skipped {
+        return;
+    }
+    let value = json!({
+        "ok": !report.failed,
+        "failed": report.failed,
+        "reason": crate::outlook_adapter::safe_sweep_error(&report.reason),
+        "at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    });
+    if db.set_setting(CONSUMER_STATUS_KEY, &value.to_string()).await.is_err() {
+        warn!(reason = "mail status save failed", "tally intake consumer poll failed");
+    }
+}
+
+async fn attach_status(health: &mut Value, db: &Db, key: &str, prefix: &str) {
+    let Ok(Some(raw)) = db.get_setting(key).await else {
+        return;
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+        return;
+    };
+    let failed = parsed.get("failed").and_then(|v| v.as_bool()).unwrap_or(false);
+    let raw_reason = parsed.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+    let reason = if raw_reason.is_empty() {
+        String::new()
+    } else {
+        crate::outlook_adapter::safe_sweep_error(raw_reason)
+    };
+    health[format!("{prefix}_last_ok")] = json!(!failed);
+    health[format!("{prefix}_last_failed")] = json!(failed);
+    health[format!("{prefix}_last_reason")] = json!(reason);
+    if let Some(at) = parsed.get("at").and_then(|v| v.as_str()) {
+        health[format!("{prefix}_last_at")] = json!(at);
+    }
+    if failed && !reason.is_empty() {
+        health[format!("{prefix}_last_error")] = json!(reason);
+    }
 }
 
 async fn tally_channel_active() -> Option<bool> {
@@ -1020,6 +1133,13 @@ Content-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n--bound--\r\n"
         assert!(stasis_origin("https://speed.tail3ae6f9.ts.net").is_err());
         assert!(!consumer_enabled_flag(None));
         assert_eq!(poll_cron_default(), "0 */2 * * * *");
+        let off = ConsumerReport::skipped("shipped off");
+        assert!(off.skipped);
+        assert!(!off.failed);
+        let failed = ConsumerReport::failed("intake list failed");
+        assert!(failed.failed);
+        assert_eq!(failed.reason, "intake list failed");
+        assert_eq!(ConsumerReport::failed("from cafe@example.test").reason, "sweep failed");
     }
 
     fn poll_cron_default() -> &'static str {
@@ -1207,5 +1327,24 @@ Content-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n--bound--\r\n"
         assert!(text.contains("BEGIN CERTIFICATE"));
         assert!(!text.contains("PRIVATE KEY"));
         let _ = stasis_client();
+    }
+
+    #[tokio::test]
+    async fn mail_failure_is_recorded_on_settings_and_shown_in_health() {
+        let db = test_db().await;
+        let report = crate::outlook_adapter::AdapterReport::failed("channel list failed", 0);
+        record_adapter_status(&db, &report).await;
+        record_consumer_status(&db, &ConsumerReport::failed("intake list failed")).await;
+        let health = health_view(&db).await;
+        assert_eq!(health["adapter_last_failed"], true);
+        assert_eq!(health["adapter_last_error"], "channel list failed");
+        assert_eq!(health["consumer_last_failed"], true);
+        assert_eq!(health["consumer_last_error"], "intake list failed");
+        assert_eq!(health["adapter_enabled"], false);
+        assert_eq!(health["consumer_enabled"], false);
+        let skipped = crate::outlook_adapter::AdapterReport::skipped("shipped off");
+        record_adapter_status(&db, &skipped).await;
+        let still = health_view(&db).await;
+        assert_eq!(still["adapter_last_error"], "channel list failed");
     }
 }
