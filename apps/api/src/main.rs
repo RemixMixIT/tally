@@ -20,6 +20,7 @@ mod doc_store;
 mod filing;
 mod pdf_sign;
 mod expenditure;
+mod family_summary;
 mod finance;
 mod finance_store;
 mod eml;

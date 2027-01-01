@@ -324,6 +324,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(api::manual_expenses::void),
         )
         .route("/expenditure", get(api::expenditure::summary))
+        .route("/family-summary", get(api::family_summary::get))
         .route("/net-worth", get(api::finance::net_worth))
         .route("/net-worth/history", get(api::finance::net_worth_history))
         .route(

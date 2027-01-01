@@ -135,7 +135,9 @@ mod tests {
     #[test]
     fn read_only_may_list_and_may_not_write() {
         assert!(!read_only_forbidden(0, &Method::GET, "/api/accounts"));
+        assert!(!read_only_forbidden(0, &Method::GET, "/api/family-summary"));
         assert!(!read_only_forbidden(0, &Method::GET, "/api/transactions"));
+        assert!(read_only_forbidden(0, &Method::POST, "/api/family-summary"));
         assert!(!read_only_forbidden(0, &Method::HEAD, "/api/bills"));
         assert!(!read_only_forbidden(0, &Method::POST, "/auth/logout"));
 

@@ -10,6 +10,7 @@ pub mod csv_import;
 pub mod director;
 pub mod documents;
 pub mod expenditure;
+pub mod family_summary;
 pub mod finance;
 pub mod goals;
 pub mod holdings;
